@@ -1007,6 +1007,8 @@ class EngineCore:
                 self._set_kv_cache_reclaimable(True)
             if preparing:
                 self.release_kv_cache_memory()
+                if self.vllm_config.model_config.checkpoint_release_weights:
+                    self.model_executor.discard(("weights",))
                 # The scheduler-side connector stops first and restarts last.
                 if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                     kv_connector.checkpoint_prepare()
@@ -2480,9 +2482,10 @@ class EngineCoreProc(EngineCore):
         self.reject_new_requests = False
 
     def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        """Drain with `mode`, then release the KV cache and what a process
-        checkpoint must not contain, such as communicator state. The state
-        becomes PREPARED once the drain completes. Repeating is a no-op.
+        """Drain with `mode`, then release the KV cache, the weights with
+        `checkpoint_release_weights`, and what a process checkpoint must not
+        contain, such as communicator state. The state becomes PREPARED once
+        the drain completes. Repeating is a no-op.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
@@ -2515,8 +2518,9 @@ class EngineCoreProc(EngineCore):
         return None
 
     def checkpoint_restore(self) -> None:
-        """Bring back what preparing released, wake the KV cache and resume
-        scheduling. Repeating is a no-op."""
+        """Bring back what preparing released, reload released weights through
+        the model loader, wake the KV cache and resume scheduling. Repeating is
+        a no-op."""
         state = self._checkpoint_state
         if state.is_restored:
             return
@@ -2532,6 +2536,9 @@ class EngineCoreProc(EngineCore):
                 kv_transfer_config.engine_id = engine_id
                 args = (engine_id,)
             self.collective_rpc("checkpoint_restore", args=args)
+            if self.vllm_config.model_config.checkpoint_release_weights:
+                self.wake_up(["weights"])
+                self.collective_rpc("reload_weights")
             if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                 kv_connector.checkpoint_restore()
             self.wake_up(["kv_cache"])
