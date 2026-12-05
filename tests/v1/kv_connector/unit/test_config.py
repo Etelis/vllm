@@ -8,7 +8,9 @@ import sys
 import pytest
 
 from vllm.config import (
+    AttentionConfig,
     CacheConfig,
+    HiSparseConfig,
     KVTransferConfig,
     ParallelConfig,
     VllmConfig,
@@ -128,6 +130,7 @@ def _build_config(
         else None
     )
     cfg = VllmConfig.__new__(VllmConfig)
+    cfg.attention_config = AttentionConfig()
     cfg.kv_transfer_config = kv_transfer_config
     cfg.model_config = SimpleNamespace(
         enable_sleep_mode=enable_sleep_mode,
@@ -221,29 +224,35 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
     assert connector_cls.supports_checkpoint(config) == supported
 
 
+_P2P_TIER = {
+    "spec_name": "TieringOffloadingSpec",
+    "secondary_tiers": [{"type": "p2p"}],
+}
+
+
 @pytest.mark.parametrize(
-    "extra_config,supported",
+    "extra_config,cuda,hisparse,supported",
     [
-        (None, True),
-        ({"spec_name": "TieringOffloadingSpec"}, True),
-        (
-            {
-                "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "fs", "root_dir": "/tmp/kv"}],
-            },
-            False,
-        ),
+        (None, True, False, True),
+        ({"spec_name": "TieringOffloadingSpec"}, True, False, True),
+        (_P2P_TIER, True, False, True),
+        (_P2P_TIER, False, False, False),
+        (None, True, True, False),
     ],
 )
-def test_offloading_connector_opts_in_to_process_checkpoints(extra_config, supported):
-    """The CPU tier is released for a process checkpoint, alone or as the tiering
-    spec's primary tier. Secondary tiers keep transfers and connections a
-    checkpoint cannot carry."""
+def test_offloading_connector_opts_in_to_process_checkpoints(
+    extra_config, cuda, hisparse, supported, monkeypatch
+):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
     config = _build_config(
         kv_connector="OffloadingConnector",
         kv_connector_extra_config=extra_config,
         enable_sleep_mode=True,
     )
+    if hisparse:
+        config.attention_config.hisparse_config = HiSparseConfig()
     connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
     assert connector_cls.supports_checkpoint(config) == supported
 
