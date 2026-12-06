@@ -32,7 +32,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
-    from queue import Queue
+    from typing import Protocol
 
     from vllm.config import VllmConfig
     from vllm.distributed.kv_events import ExternalBlockHash
@@ -42,12 +42,16 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
+    class _OutputQueue(Protocol):
+        def put_nowait(self, item: tuple[int, EngineCoreOutputs], /) -> None: ...
+
+
 logger = init_logger(__name__)
 
 
 def send_listed_abort_outputs(
     requests: list[Request],
-    output_queue: Queue[tuple[int, EngineCoreOutputs] | bytes],
+    output_queue: _OutputQueue,
 ) -> list[Request]:
     """Send the final outputs of the aborted requests that have an object
     listing, with it, and return the other requests."""

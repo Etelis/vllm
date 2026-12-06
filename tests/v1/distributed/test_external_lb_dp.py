@@ -175,6 +175,7 @@ class ExternalLBServerManager:
         dp_size: int | None = None,
         elastic_ep_scale_up_launch: bool = False,
         slot: int | None = None,
+        master_ip: str | None = None,
     ) -> tuple[RemoteOpenAIServer, list[str]]:
         """Start one externally managed DP rank."""
         dp_size = self.dp_size if dp_size is None else dp_size
@@ -205,6 +206,8 @@ class ExternalLBServerManager:
                 str(current_platform.device_id_to_physical_device_id(i))
                 for i in range(slot * self.tp_size, (slot + 1) * self.tp_size)
             )
+        if master_ip is not None:
+            server_args.extend(["--data-parallel-address", master_ip])
         if elastic_ep_scale_up_launch:
             env_dict["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
 
@@ -379,7 +382,7 @@ def _wait_for_scale_requests_to_start(
     os.getenv("VLLM_USE_RUST_FRONTEND") == "1",
     reason="Elastic EP scaling is not supported by the Rust frontend",
 )
-@pytest.mark.parametrize("departing", [None, 1], ids=["append", "middle"])
+@pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
 def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
     initial_size = 2 if departing is None else 3
     redundant = 0 if initial_size == 2 else 32
@@ -450,12 +453,14 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
             ]
             verify(servers)
 
+        master_ip = _get_parallel_config(servers[0])["data_parallel_master_ip"]
         grow = [executor.submit(_send_scale_command, s, 3) for s in servers]
         _wait_for_scale_requests_to_start(grow, servers[0])
         joining, _ = server_manager.start_rank(
             rank=2,
             dp_size=3,
             slot=departing,
+            master_ip=master_ip,
             elastic_ep_scale_up_launch=True,
         )
         for request in grow:

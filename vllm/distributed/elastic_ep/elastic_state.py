@@ -257,7 +257,11 @@ class ElasticEPScalingState:
         assert self.old_dp_group is not None
 
         if state == ScaleDownRemovingEngineState.PREPARE:
-            assert self.old_dp_group.rank() > 0
+            assert self.reconfig_request is not None
+            assert (
+                self.old_dp_group.rank() > 0
+                or self.reconfig_request.coordinator_addresses
+            )
             self._commit_scale_down(removing=True)
             external_lb = self.vllm_config.parallel_config.data_parallel_external_lb
             if external_lb:

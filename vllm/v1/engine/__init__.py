@@ -418,6 +418,7 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
     removed_dp_ranks: list[int] | None = None
+    coordinator_addresses: tuple[str, str, str] | None = None
 
     def target_dp_rank(self, old_rank: int) -> int:
         removed = self.removed_dp_ranks

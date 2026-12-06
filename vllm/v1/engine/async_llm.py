@@ -1463,8 +1463,6 @@ class AsyncLLM(EngineClient):
             scale_down_rank_mapping(
                 old_data_parallel_size, new_data_parallel_size, removed_dp_ranks
             )
-            if 0 in removed_dp_ranks:
-                raise ValueError("The DP coordinator requires rank 0 to remain live")
             removed_dp_ranks = sorted(removed_dp_ranks)
             if removed_dp_ranks == list(
                 range(new_data_parallel_size, old_data_parallel_size)

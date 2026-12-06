@@ -203,8 +203,10 @@ current DP rank. To remove rank 1 from a three-rank group, use
 `{"new_data_parallel_size": 2, "removed_dp_ranks": [1]}`. Ranks 0 and 2 become
 ranks 0 and 1. Omitting `removed_dp_ranks` removes the highest ranks first.
 
-Keep all participants alive until the resize succeeds. Rank 0 hosts the DP
-coordinator and must remain live. The `nixl_ep` and `mooncake_ep` backends support
+Keep all participants alive until the resize succeeds. When the list includes
+rank 0, the lowest surviving rank hosts the new DP coordinator and rendezvous.
+For the next scale-up, point joining processes at that host with
+`--data-parallel-address`. The `nixl_ep` and `mooncake_ep` backends support
 removing a suffix of the DP group. With prefill context parallelism of one,
 keep at least two DP ranks for non-suffix removal.
 

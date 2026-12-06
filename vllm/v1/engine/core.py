@@ -100,6 +100,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.coordinator import CoordinatorReconnect
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -1400,7 +1401,9 @@ class EngineCoreProc(EngineCore):
         engine_index: int = 0,
     ):
         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
-        self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes]()
+        self.output_queue = queue.Queue[
+            tuple[int, EngineCoreOutputs] | CoordinatorReconnect | bytes
+        ]()
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
@@ -2285,7 +2288,7 @@ class EngineCoreProc(EngineCore):
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
-        with ExitStack() as stack, zmq.Context() as ctx:
+        with zmq.Context() as ctx, ExitStack() as stack:
             input_sockets = [
                 stack.enter_context(
                     make_zmq_socket(
@@ -2297,15 +2300,11 @@ class EngineCoreProc(EngineCore):
             if coord_input_address is None:
                 coord_socket = None
             else:
-                coord_socket = stack.enter_context(
-                    make_zmq_socket(
-                        ctx,
-                        coord_input_address,
-                        zmq.XSUB,
-                        identity=identity,
-                        bind=False,
-                    )
+                coord_socket = make_zmq_socket(
+                    ctx, coord_input_address, zmq.XSUB, identity=identity, bind=False
                 )
+                # EEP can replace this socket while the engine is paused.
+                stack.callback(lambda: coord_socket and coord_socket.close(linger=0))
                 # Send subscription message to coordinator.
                 coord_socket.send(b"\x01")
 
@@ -2360,6 +2359,12 @@ class EngineCoreProc(EngineCore):
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
+                        if method == "reconnect_eep_coordinator":
+                            assert coord_socket is not None
+                            coord_socket = CoordinatorReconnect.switch_input(
+                                self, coord_socket, poller, client_idx, call_id, *args
+                            )
+                            break  # Discard events for the previous socket.
                         if method == FT_UTILITY_METHOD:
                             self.ft_sentinel.handle_command(
                                 client_idx, call_id, args[0]
@@ -2414,6 +2419,10 @@ class EngineCoreProc(EngineCore):
 
             while True:
                 output = self.output_queue.get()
+                if isinstance(output, CoordinatorReconnect):
+                    assert coord_socket is not None
+                    output.switch_output(coord_socket)
+                    continue
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
                         socket.send(output)

@@ -1613,11 +1613,11 @@ class DPAsyncMPClient(AsyncMPClient):
         if resources.stats_update_task is not None:
             return
 
-        assert self.stats_update_address is not None
-        stats_addr: str = self.stats_update_address
         assert len(self.engine_ranks_managed) > 0
 
         async def run_engine_stats_update_task():
+            stats_addr = self.stats_update_address
+            assert stats_addr is not None
             with (
                 make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0) as socket,
                 make_zmq_socket(
