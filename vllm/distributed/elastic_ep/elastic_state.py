@@ -290,7 +290,7 @@ class ElasticEPScalingState:
 
     @property
     def ready_key(self) -> str:
-        return f"eep_ready/{self.engine_core.dp_rank}"
+        return f"eep_ready/{self.new_parallel_config.data_parallel_rank}"
 
     def _mark_ready_for_switch(self) -> None:
         parallel_config = self.new_parallel_config
@@ -416,6 +416,7 @@ class ElasticEPScalingState:
                 "commit_scale_down",
                 self.reconfig_request.new_data_parallel_size,
                 removing,
+                self.reconfig_request.removed_dp_ranks,
             ),
         )
         if self.old_dp_group.rank() == 0:

@@ -417,6 +417,19 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port: int
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
+    removed_dp_ranks: list[int] | None = None
+
+    def target_dp_rank(self, old_rank: int) -> int:
+        removed = self.removed_dp_ranks
+        if removed is None:
+            return (
+                old_rank
+                if old_rank < self.new_data_parallel_size
+                else ReconfigureRankType.SHUTDOWN_CURRENT_RANK
+            )
+        if old_rank in removed:
+            return ReconfigureRankType.SHUTDOWN_CURRENT_RANK
+        return old_rank - sum(rank < old_rank for rank in removed)
 
 
 class ReconfigureRankType(enum.IntEnum):

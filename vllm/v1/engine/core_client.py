@@ -294,7 +294,9 @@ class EngineCoreClient(ABC):
     async def commit_elastic_ep(self) -> None:
         raise NotImplementedError
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, removed_dp_ranks: list[int] | None = None
+    ) -> None:
         raise NotImplementedError
 
     async def abort_external_elastic_ep(self, error: str) -> None:
@@ -1765,7 +1767,9 @@ class DPAsyncMPClient(AsyncMPClient):
         assert coordinator is not None
         return coordinator
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, removed_dp_ranks: list[int] | None = None
+    ) -> None:
         cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
 
         assert new_data_parallel_size != cur_data_parallel_size, (
@@ -1773,7 +1777,7 @@ class DPAsyncMPClient(AsyncMPClient):
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
         await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
+            cur_data_parallel_size, new_data_parallel_size, removed_dp_ranks
         )
 
     async def commit_elastic_ep(self) -> None:
@@ -2019,8 +2023,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
         self._prepared_elastic_ep = None
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, removed_dp_ranks: list[int] | None = None
+    ) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
+        if removed_dp_ranks is not None:
+            raise ValueError("Selected rank removal requires external Elastic EP")
         if (prepared := self._prepared_elastic_ep) is not None:
             if prepared[0] == new_data_parallel_size:
                 return

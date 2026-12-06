@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 import os
 import threading
 import time
@@ -138,6 +139,16 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
 
 
+def test_selected_shrink_preserves_ep_lane_order():
+    from vllm.distributed.elastic_ep.shrink import scale_down_rank_mapping
+
+    mapping = scale_down_rank_mapping(4, 2, [2, 0], ep_ranks_per_dp_rank=2)
+    assert list(mapping.values()) == [-1, -1, 0, 1, -1, -1, 2, 3]
+    for invalid in ([1], [1, 1], [0, 4], [-1, 2]):
+        with pytest.raises(ValueError, match="removed_dp_ranks"):
+            scale_down_rank_mapping(4, 2, invalid)
+
+
 class ExternalLBServerManager:
     """Manages data parallel vLLM server instances for external
     load balancer testing."""
@@ -163,9 +174,11 @@ class ExternalLBServerManager:
         rank: int,
         dp_size: int | None = None,
         elastic_ep_scale_up_launch: bool = False,
+        slot: int | None = None,
     ) -> tuple[RemoteOpenAIServer, list[str]]:
         """Start one externally managed DP rank."""
         dp_size = self.dp_size if dp_size is None else dp_size
+        slot = rank if slot is None else slot
         server_args = self.base_server_args.copy()
         server_args.extend(
             [
@@ -178,7 +191,7 @@ class ExternalLBServerManager:
                 "--tensor-parallel-size",
                 str(self.tp_size),
                 "--port",
-                str(8000 + rank),
+                str(8000 + slot),
                 "--api-server-count",
                 str(self.api_server_count),
             ]
@@ -190,7 +203,7 @@ class ExternalLBServerManager:
         if not current_platform.is_xpu():
             env_dict[current_platform.device_control_env_var] = ",".join(
                 str(current_platform.device_id_to_physical_device_id(i))
-                for i in range(rank * self.tp_size, (rank + 1) * self.tp_size)
+                for i in range(slot * self.tp_size, (slot + 1) * self.tp_size)
             )
         if elastic_ep_scale_up_launch:
             env_dict["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
@@ -318,17 +331,21 @@ def _assert_expert_parallel_config(
 
 
 def _send_scale_command(
-    server: RemoteOpenAIServer, new_dp_size: int
+    server: RemoteOpenAIServer, new_dp_size: int, removed: list[int] | None = None
 ) -> requests.Response:
+    payload: dict[str, int | list[int]] = {"new_data_parallel_size": new_dp_size}
+    if removed is not None:
+        payload["removed_dp_ranks"] = removed
     return requests.post(
         server.url_for("scale_elastic_ep"),
-        json={"new_data_parallel_size": new_dp_size},
+        json=payload,
         timeout=600,
     )
 
 
 def _wait_for_scale_requests_to_start(
     scale_requests: list[Future[requests.Response]],
+    leader: RemoteOpenAIServer,
     timeout: float = 30,
 ) -> None:
     deadline = time.monotonic() + timeout
@@ -341,7 +358,12 @@ def _wait_for_scale_requests_to_start(
                     f"{response.status_code} {response.text}"
                 )
 
-        if all(request.running() for request in scale_requests):
+        status = requests.post(leader.url_for("is_scaling_elastic_ep"), timeout=5)
+        status.raise_for_status()
+        if (
+            status.json()["phase"] == "preparing"
+            and status.json()["requested_data_parallel_size"] == 3
+        ):
             return
         time.sleep(0.1)
 
@@ -357,7 +379,10 @@ def _wait_for_scale_requests_to_start(
     os.getenv("VLLM_USE_RUST_FRONTEND") == "1",
     reason="Elastic EP scaling is not supported by the Rust frontend",
 )
-def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
+@pytest.mark.parametrize("departing", [None, 1], ids=["append", "middle"])
+def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
+    initial_size = 2 if departing is None else 3
+    redundant = 0 if initial_size == 2 else 32
     server_args = [
         *default_server_args,
         "--enable-expert-parallel",
@@ -370,45 +395,73 @@ def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
         "3",
         "--enable-eplb",
         "--eplb-config",
-        '{"communicator":"pynccl","num_redundant_experts":0,"use_async":false}',
+        json.dumps(
+            {
+                "communicator": "pynccl",
+                "num_redundant_experts": redundant,
+                "use_async": False,
+            }
+        ),
     ]
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,
-        dp_size=2,
+        dp_size=initial_size,
         api_server_count=1,
         base_server_args=server_args,
     )
 
-    with server_manager:
-        existing_servers = [server for server, _ in server_manager.servers]
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            scale_requests = [
-                executor.submit(_send_scale_command, server, 3)
-                for server in existing_servers
-            ]
-            _wait_for_scale_requests_to_start(scale_requests)
-            server_manager.start_rank(
-                rank=2,
-                dp_size=3,
-                elastic_ep_scale_up_launch=True,
+    def verify(servers):
+        for rank, server in enumerate(servers):
+            config = _get_parallel_config(server)
+            assert config["data_parallel_size"] == len(servers)
+            assert config["data_parallel_rank"] == rank
+            assert config["eplb_config"]["num_redundant_experts"] == (
+                32 if len(servers) == 3 else 0
             )
-
-            for request in scale_requests:
-                response = request.result(timeout=600)
-                assert response.status_code == 200, response.text
-
-        for server, _ in server_manager.servers:
-            parallel_config = _get_parallel_config(server)
-            assert parallel_config["data_parallel_size"] == 3
-            assert parallel_config["eplb_config"]["num_redundant_experts"] == 32
             with server.get_client() as client:
                 completion = client.completions.create(
                     model=ELASTIC_EP_MODEL_NAME,
-                    prompt="Hello, my name is",
+                    prompt="The capital of France is",
                     max_tokens=5,
                     temperature=0.0,
                 )
+            assert "paris" in completion.choices[0].text.lower()
             assert completion.choices[0].finish_reason in ("length", "stop")
+
+    with server_manager, ThreadPoolExecutor(max_workers=initial_size) as executor:
+        servers = sorted(
+            (s for s, _ in server_manager.servers),
+            key=lambda s: _get_parallel_config(s)["data_parallel_rank"],
+        )
+        if departing is not None:
+            verify(servers)
+            shrink = [
+                executor.submit(_send_scale_command, s, 2, [departing]) for s in servers
+            ]
+            for request in shrink:
+                response = request.result(timeout=600)
+                assert response.status_code == 200, response.text
+            retired = servers.pop(departing)
+            retired._terminate_process_tree()
+            assert retired.proc.poll() is not None
+            retired._unregister_active_server()
+            server_manager.servers[:] = [
+                (s, a) for s, a in server_manager.servers if s is not retired
+            ]
+            verify(servers)
+
+        grow = [executor.submit(_send_scale_command, s, 3) for s in servers]
+        _wait_for_scale_requests_to_start(grow, servers[0])
+        joining, _ = server_manager.start_rank(
+            rank=2,
+            dp_size=3,
+            slot=departing,
+            elastic_ep_scale_up_launch=True,
+        )
+        for request in grow:
+            response = request.result(timeout=600)
+            assert response.status_code == 200, response.text
+        verify([*servers, joining])
 
 
 def test_external_lb_server_info(server_manager):

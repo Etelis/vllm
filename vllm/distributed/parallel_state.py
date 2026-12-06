@@ -1564,6 +1564,7 @@ def _init_stateless_group(
     coord_store: Store,
     use_device_communicator: bool = True,
     use_all2all: bool = False,
+    global_rank: int | None = None,
 ) -> "StatelessGroupCoordinator":
     """Create a StatelessGroupCoordinator with the given parameters."""
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
@@ -1577,7 +1578,7 @@ def _init_stateless_group(
         group_name=group_name,
         host=host,
         coord_store=coord_store,
-        global_rank=world.rank,
+        global_rank=world.rank if global_rank is None else global_rank,
         global_world_size=world.world_size,
         use_all2all=use_all2all,
     )

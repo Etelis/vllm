@@ -1429,17 +1429,58 @@ class AsyncLLM(EngineClient):
             raise
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        removed_dp_ranks: list[int] | None = None,
     ):
         """Scale the elastic EP data parallel size."""
         async with self._elastic_ep_lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            await self._scale_elastic_ep(
+                new_data_parallel_size, drain_timeout, removed_dp_ranks
+            )
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        removed_dp_ranks: list[int] | None = None,
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
+        if removed_dp_ranks is not None:
+            from vllm.distributed.elastic_ep.shrink import scale_down_rank_mapping
+
+            if not (
+                parallel_config.enable_elastic_ep
+                and parallel_config.data_parallel_external_lb
+            ):
+                raise ValueError("Selected rank removal requires external Elastic EP")
+            if parallel_config.data_parallel_size_local != 1:
+                raise ValueError(
+                    "Selected rank removal requires one DP rank per frontend"
+                )
+            scale_down_rank_mapping(
+                old_data_parallel_size, new_data_parallel_size, removed_dp_ranks
+            )
+            if 0 in removed_dp_ranks:
+                raise ValueError("The DP coordinator requires rank 0 to remain live")
+            removed_dp_ranks = sorted(removed_dp_ranks)
+            if removed_dp_ranks == list(
+                range(new_data_parallel_size, old_data_parallel_size)
+            ):
+                removed_dp_ranks = None
+            elif (
+                new_data_parallel_size == 1
+                and parallel_config.prefill_context_parallel_size == 1
+            ):
+                raise ValueError(
+                    "Selected rank removal requires a target EP all-to-all group"
+                )
+            elif parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep"):
+                raise ValueError(
+                    "This persistent-buffer backend requires suffix removal"
+                )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1449,7 +1490,11 @@ class AsyncLLM(EngineClient):
 
         # recreate stat loggers before the new engines start: they send
         # scheduler stats as soon as they come up.
-        if new_data_parallel_size > old_data_parallel_size and self.log_stats:
+        if (
+            new_data_parallel_size > old_data_parallel_size
+            and self.log_stats
+            and not parallel_config.data_parallel_external_lb
+        ):
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
             # unregister during initialization. Need to understand
@@ -1463,7 +1508,9 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        await self.engine_core.prepare_elastic_ep(
+            new_data_parallel_size, removed_dp_ranks
+        )
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
@@ -1472,7 +1519,12 @@ class AsyncLLM(EngineClient):
         rank_will_retire = (
             parallel_config.data_parallel_external_lb
             and new_data_parallel_size < old_data_parallel_size
-            and parallel_config.data_parallel_rank >= new_data_parallel_size
+            and parallel_config.data_parallel_rank
+            in (
+                removed_dp_ranks
+                if removed_dp_ranks is not None
+                else range(new_data_parallel_size, old_data_parallel_size)
+            )
         )
         if rank_will_retire:
             set_elastic_ep_rank_retired(True)
