@@ -385,32 +385,37 @@ def _wait_for_scale_requests_to_start(
 @pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
 def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
     initial_size = 2 if departing is None else 3
-    redundant = 0 if initial_size == 2 else 32
-    server_args = [
-        *default_server_args,
-        "--enable-expert-parallel",
-        "--all2all-backend",
-        "allgather_reducescatter",
-        "--attention-backend",
-        "TRITON_MLA",
-        "--enable-elastic-ep",
-        "--elastic-ep-max-dp-size",
-        "3",
-        "--enable-eplb",
-        "--eplb-config",
-        json.dumps(
-            {
-                "communicator": "pynccl",
-                "num_redundant_experts": redundant,
-                "use_async": False,
-            }
-        ),
-    ]
+
+    def server_args(dp_size: int) -> list[str]:
+        return [
+            *default_server_args,
+            # Keep memory available for both sets of process groups during resize.
+            "--kv-cache-memory-bytes",
+            "1G",
+            "--enable-expert-parallel",
+            "--all2all-backend",
+            "allgather_reducescatter",
+            "--attention-backend",
+            "TRITON_MLA",
+            "--enable-elastic-ep",
+            "--elastic-ep-max-dp-size",
+            "3",
+            "--enable-eplb",
+            "--eplb-config",
+            json.dumps(
+                {
+                    "communicator": "pynccl",
+                    "num_redundant_experts": 32 if dp_size == 3 else 0,
+                    "use_async": False,
+                }
+            ),
+        ]
+
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,
         dp_size=initial_size,
         api_server_count=1,
-        base_server_args=server_args,
+        base_server_args=server_args(initial_size),
     )
 
     def verify(servers):
@@ -456,6 +461,7 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
         master_ip = _get_parallel_config(servers[0])["data_parallel_master_ip"]
         grow = [executor.submit(_send_scale_command, s, 3) for s in servers]
         _wait_for_scale_requests_to_start(grow, servers[0])
+        server_manager.base_server_args = server_args(3)
         joining, _ = server_manager.start_rank(
             rank=2,
             dp_size=3,

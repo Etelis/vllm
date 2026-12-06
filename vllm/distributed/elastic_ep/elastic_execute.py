@@ -402,6 +402,7 @@ class ElasticEPScalingExecutor:
             dp_size_=dp_group.world_size,
             sp_size_=sp_size,
             vllm_parallel_config=parallel_config,
+            dp_rank=dp_group.rank_in_group,
         )
         return replace(
             module.moe_config,
