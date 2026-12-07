@@ -897,10 +897,7 @@ class ExternalElasticEPScaleCoordinator:
 
             if remaining:
                 self._update_parallel_config(bootstrap, prepared.num_redundant_experts)
-                if bootstrap.removed_dp_ranks is not None:
-                    self.client.vllm_config.parallel_config.data_parallel_rank = (
-                        target_rank
-                    )
+                self.client.vllm_config.parallel_config.data_parallel_rank = target_rank
                 if target_rank == 0:
                     self.client._coord_store = self.reconfig_store_ref
                     if self.successor_coordinator is not None:

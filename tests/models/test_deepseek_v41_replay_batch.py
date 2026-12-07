@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
@@ -211,7 +211,8 @@ def test_replay_context_restores_tp_routing_rows(state):
     count = len(REPLAY_ROWS)
     assert context.batch_descriptor.num_tokens == count
     capturer = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
-    capturer.dp_rank, capturer.tp_size = 0, 2
+    capturer.parallel_config = ParallelConfig()
+    capturer.tp_size = 2
     capturer.restore_rows = capturer._restore_local_topk_ids
     capturer.device_buffer = torch.full((401, 1, 2), -1, device=DEVICE)
     expected = torch.tensor(REPLAY_ROWS, device=DEVICE)[:, None].expand(-1, 2)

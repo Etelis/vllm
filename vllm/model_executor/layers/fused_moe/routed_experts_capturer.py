@@ -114,7 +114,7 @@ class RoutedExpertsCapturer:
             dtype=torch.int32,
             device=current_platform.device_type,
         )
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+        self.parallel_config = vllm_config.parallel_config
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
             self._restore_local_topk_ids
@@ -149,6 +149,7 @@ class RoutedExpertsCapturer:
         where only the publishing TP0 rank needs the real rows.
         """
         n = topk_ids.shape[0]
+        dp_rank = self.parallel_config.data_parallel_rank
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None:
             if ctx.batch_descriptor is None:
@@ -156,9 +157,9 @@ class RoutedExpertsCapturer:
             num_local_tokens = ctx.batch_descriptor.num_tokens
         else:
             num_tokens_dp = dp_metadata.num_tokens_across_dp_cpu
-            num_local_tokens = int(num_tokens_dp[self.dp_rank].item())
+            num_local_tokens = int(num_tokens_dp[dp_rank].item())
             if n == int(num_tokens_dp.sum().item()):
-                end = int(num_tokens_dp[: self.dp_rank + 1].sum().item())
+                end = int(num_tokens_dp[: dp_rank + 1].sum().item())
                 return topk_ids[end - num_local_tokens : end]
 
         if n == num_local_tokens:
@@ -175,7 +176,7 @@ class RoutedExpertsCapturer:
                         f"{num_dp_ranks}"
                     )
                 shards_per_dp_rank = len(shard_sizes) // num_dp_ranks
-                first_shard = self.dp_rank * shards_per_dp_rank
+                first_shard = dp_rank * shards_per_dp_rank
                 start = sum(shard_sizes[:first_shard])
                 return topk_ids[start : start + num_local_tokens]
 
@@ -190,7 +191,7 @@ class RoutedExpertsCapturer:
         raise AssertionError(
             f"RoutedExpertsCapturer: unexpected topk_ids batch dim {n} "
             f"(local_tokens={num_local_tokens}, "
-            f"dp_rank={self.dp_rank}, tp_size={self.tp_size})"
+            f"dp_rank={dp_rank}, tp_size={self.tp_size})"
         )
 
     def snapshot_routing_data(self, num_tokens: int) -> torch.Tensor:

@@ -148,8 +148,12 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 
 
 def test_normalize_selected_shrink():
-    config = SimpleNamespace(
+    from vllm.config import ParallelConfig
+
+    config = ParallelConfig(
         enable_elastic_ep=True,
+        enable_eplb=True,
+        enable_expert_parallel=True,
         data_parallel_external_lb=True,
         data_parallel_size_local=1,
         data_parallel_size=4,
@@ -161,37 +165,6 @@ def test_normalize_selected_shrink():
         assert normalize_removed_dp_ranks(config, 2, [3, 2]) is None
         with pytest.raises(ValueError, match="requires suffix removal"):
             normalize_removed_dp_ranks(config, 2, [0, 2])
-
-
-@pytest.mark.parametrize(
-    ("elastic_ep", "rank", "expected"), [(False, 0, 3), (True, 1, 1)]
-)
-def test_coordinator_output_rank(elastic_ep, rank, expected):
-    from queue import Queue
-
-    import zmq
-
-    from vllm.v1.engine import EngineCoreOutputs
-    from vllm.v1.engine.core import EngineCoreProc
-    from vllm.v1.serial_utils import MsgpackDecoder
-
-    # A non-MoE replica also has a local rank different from its frontend identity.
-    config = SimpleNamespace(
-        enable_elastic_ep=elastic_ep,
-        data_parallel_external_lb=elastic_ep,
-        data_parallel_rank=rank,
-    )
-    core = object.__new__(EngineCoreProc)
-    core.vllm_config = SimpleNamespace(parallel_config=config)
-    core.output_queue = Queue()
-    core.output_queue.put((-1, EngineCoreOutputs(wave_complete=1)))
-    core.output_queue.put(core.ENGINE_CORE_DEAD)
-    with zmq.Context() as ctx, ctx.socket(zmq.PULL) as receiver:
-        port = receiver.bind_to_random_port("tcp://127.0.0.1")
-        core.process_output_sockets([], f"tcp://127.0.0.1:{port}", engine_index=3)
-        assert receiver.poll(5000)
-        output = MsgpackDecoder(EngineCoreOutputs).decode(receiver.recv_multipart())
-        assert output.engine_index == expected
 
 
 def test_selected_shrink_preserves_ep_lane_order():
@@ -454,6 +427,7 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
             # Keep memory available for both sets of process groups during resize.
             "--kv-cache-memory-bytes",
             "1G",
+            *(["--enable-return-routed-experts"] if departing == 1 else []),
             "--enable-expert-parallel",
             "--all2all-backend",
             "allgather_reducescatter",
@@ -494,9 +468,22 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
                     prompt="The capital of France is",
                     max_tokens=5,
                     temperature=0.0,
+                    extra_body={"return_token_ids": True},
                 )
             assert "paris" in completion.choices[0].text.lower()
             assert completion.choices[0].finish_reason in ("length", "stop")
+            if departing == 1:
+                import io
+
+                import numpy as np
+                import pybase64
+
+                choice = completion.choices[0].model_dump()
+                rows = np.load(io.BytesIO(pybase64.b64decode(choice["routed_experts"])))
+                assert (
+                    rows.shape[0]
+                    == completion.usage.prompt_tokens + len(choice["token_ids"]) - 1
+                )
 
     with server_manager, ThreadPoolExecutor(max_workers=initial_size) as executor:
         servers = sorted(

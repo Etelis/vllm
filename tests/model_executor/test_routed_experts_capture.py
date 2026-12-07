@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    CUDAGraphMode,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.config.compilation import CompilationMode
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
@@ -63,7 +69,8 @@ def _capturer_with_buffer(
     # VllmConfig dependency. The CUDA device-tensor allocation in the
     # real constructor is not what we are exercising here.
     c = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
-    c.dp_rank = dp_rank
+    c.parallel_config = ParallelConfig()
+    c.parallel_config.data_parallel_rank = dp_rank
     c.tp_size = tp_size
     c.restore_rows = c._restore_local_topk_ids
     c.output_dtype = torch.uint8
@@ -216,7 +223,7 @@ def test_public_binding_supports_direct_capture_source():
     assert calls == [(3, topk_ids)]
 
 
-def _cpu_capturer(tmp_path, monkeypatch):
+def _cpu_capturer(tmp_path, monkeypatch, parallel_config=None):
     from transformers import MixtralConfig
 
     from vllm.platforms.cpu import CpuPlatform
@@ -235,10 +242,24 @@ def _cpu_capturer(tmp_path, monkeypatch):
             enforce_eager=True,
             skip_tokenizer_init=True,
         ),
+        parallel_config=parallel_config or ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
     )
     monkeypatch.setattr(f"{_REC_MODULE}.current_platform", CpuPlatform())
     return RoutedExpertsCapturer(8, config)
+
+
+def test_capture_follows_surviving_dp_rank(tmp_path, monkeypatch):
+    config = ParallelConfig(data_parallel_size=3, data_parallel_rank=2)
+    capturer = _cpu_capturer(tmp_path, monkeypatch, config)
+
+    config.data_parallel_size = 2
+    config.data_parallel_rank = 1
+    ctx = _forward_context(dp_metadata=DPMetadata(torch.tensor([1, 2])))
+    ids = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
+    with override_forward_context(ctx):
+        capturer.capture(layer_id=0, topk_ids=ids)
+    assert torch.equal(capturer.device_buffer[:2, 0], ids[1:])
 
 
 def test_custom_restorer_writes_returned_rows(tmp_path, monkeypatch):

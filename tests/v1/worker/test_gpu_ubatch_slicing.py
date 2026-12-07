@@ -484,7 +484,7 @@ class _YieldingModel(torch.nn.Module):
 
 def _make_capturer(num_tokens: int, device: torch.device) -> RoutedExpertsCapturer:
     capturer = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
-    capturer.dp_rank = 0
+    capturer.parallel_config = ParallelConfig()
     capturer.tp_size = 1
     capturer.restore_rows = capturer._restore_local_topk_ids
     capturer.device_buffer = torch.full(

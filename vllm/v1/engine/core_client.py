@@ -1683,15 +1683,7 @@ class DPAsyncMPClient(AsyncMPClient):
                         # Coordinator including all EngineCores. Slice to get
                         # just the cores managed by this client.
                         ranks = self.engine_ranks_managed
-                        start = ranks[0]
-                        config = self.vllm_config.parallel_config
-                        if (
-                            config.enable_elastic_ep
-                            and config.data_parallel_external_lb
-                        ):
-                            # The transport identity stays fixed when a DP rank moves.
-                            start = config.data_parallel_rank
-                        count_slice = slice(start, start + len(ranks))
+                        count_slice = slice(ranks[0], ranks[-1] + 1)
                         sliced_counts = counts[count_slice]
                         self.lb_engines = sliced_counts
                         logger.debug(

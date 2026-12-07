@@ -503,6 +503,8 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
 
     def switch_and_prepare(self) -> tuple[GroupCoordinator | None, ...]:
+        from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
         if not self._can_reuse_fused_moe_kernel():
             self._release_cuda_graphs()
         retired_groups = _replace_active_groups(**pop_standby_groups())
@@ -513,25 +515,33 @@ class ElasticEPScalingExecutor:
         new_dp_size = reconfig_request.new_data_parallel_size
         new_ep_size = get_ep_group().world_size
 
-        parallel_config.data_parallel_size = new_dp_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank = reconfig_request.new_data_parallel_rank
-        if (
-            reconfig_request.new_data_parallel_rank_local
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank_local = (
+        configs = [parallel_config]
+        speculator = self.worker.model_runner.speculator
+        if isinstance(speculator, DraftModelSpeculator):
+            # A different draft DCP size creates a separate parallel config.
+            draft = speculator.vllm_config.parallel_config
+            if draft is not parallel_config:
+                configs.append(draft)
+        for config in configs:
+            config.data_parallel_size = new_dp_size
+            if (
+                reconfig_request.new_data_parallel_rank
+                != ReconfigureRankType.KEEP_CURRENT_RANK
+            ):
+                config.data_parallel_rank = reconfig_request.new_data_parallel_rank
+            if (
                 reconfig_request.new_data_parallel_rank_local
+                != ReconfigureRankType.KEEP_CURRENT_RANK
+            ):
+                config.data_parallel_rank_local = (
+                    reconfig_request.new_data_parallel_rank_local
+                )
+            config.data_parallel_master_ip = (
+                reconfig_request.new_data_parallel_master_ip
             )
-        parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
+            config.data_parallel_master_port = (
+                reconfig_request.new_data_parallel_master_port
+            )
 
         # Reconfigure MoE modules with new EP size
         moe_modules = [
