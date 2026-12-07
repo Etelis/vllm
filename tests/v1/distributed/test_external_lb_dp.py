@@ -163,6 +163,37 @@ def test_normalize_selected_shrink():
             normalize_removed_dp_ranks(config, 2, [0, 2])
 
 
+@pytest.mark.parametrize(
+    ("elastic_ep", "rank", "expected"), [(False, 0, 3), (True, 1, 1)]
+)
+def test_coordinator_output_rank(elastic_ep, rank, expected):
+    from queue import Queue
+
+    import zmq
+
+    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.serial_utils import MsgpackDecoder
+
+    # A non-MoE replica also has a local rank different from its frontend identity.
+    config = SimpleNamespace(
+        enable_elastic_ep=elastic_ep,
+        data_parallel_external_lb=elastic_ep,
+        data_parallel_rank=rank,
+    )
+    core = object.__new__(EngineCoreProc)
+    core.vllm_config = SimpleNamespace(parallel_config=config)
+    core.output_queue = Queue()
+    core.output_queue.put((-1, EngineCoreOutputs(wave_complete=1)))
+    core.output_queue.put(core.ENGINE_CORE_DEAD)
+    with zmq.Context() as ctx, ctx.socket(zmq.PULL) as receiver:
+        port = receiver.bind_to_random_port("tcp://127.0.0.1")
+        core.process_output_sockets([], f"tcp://127.0.0.1:{port}", engine_index=3)
+        assert receiver.poll(5000)
+        output = MsgpackDecoder(EngineCoreOutputs).decode(receiver.recv_multipart())
+        assert output.engine_index == expected
+
+
 def test_selected_shrink_preserves_ep_lane_order():
     from vllm.v1.engine import ReconfigureDistributedRequest
 

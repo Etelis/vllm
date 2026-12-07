@@ -2435,9 +2435,9 @@ class EngineCoreProc(EngineCore):
                     # Don't reuse buffer for coordinator message
                     # which will be very small.
                     assert coord_socket is not None
-                    outputs.engine_index = (
-                        self.vllm_config.parallel_config.data_parallel_rank
-                    )
+                    config = self.vllm_config.parallel_config
+                    if config.enable_elastic_ep and config.data_parallel_external_lb:
+                        outputs.engine_index = config.data_parallel_rank
                     coord_socket.send_multipart(encoder.encode(outputs))
                     continue
 
