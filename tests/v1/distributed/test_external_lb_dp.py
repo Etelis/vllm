@@ -96,24 +96,17 @@ def test_external_elastic_ep_calculates_target_expert_redundancy():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dp_rank", range(4))
-@pytest.mark.parametrize(
-    ("target", "redundancy", "error"),
-    [(2, 0, "cannot retain all model experts"), (1, 384, "target EP all-to-all group")],
-)
-async def test_validate_shrink_on_every_rank(
-    dp_rank, target, redundancy, error, monkeypatch
-):
-    """Reject an unsupported target before publishing or waiting for an epoch."""
+async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
+    """Validate expert capacity on every rank before waiting for an epoch."""
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
             parallel_config=SimpleNamespace(
                 data_parallel_rank=dp_rank,
                 elastic_ep_max_dp_size=4,
-                prefill_context_parallel_size=1,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
-                eplb_config=SimpleNamespace(num_redundant_experts=redundancy),
+                eplb_config=SimpleNamespace(num_redundant_experts=0),
             ),
         )
     )
@@ -123,8 +116,8 @@ async def test_validate_shrink_on_every_rank(
         "vllm.distributed.utils.get_cached_tcp_store_client", lambda *args: store
     )
 
-    with pytest.raises(ValueError, match=error):
-        await asyncio.wait_for(coordinator.prepare(4, target), timeout=1)
+    with pytest.raises(ValueError, match="cannot retain all model experts"):
+        await asyncio.wait_for(coordinator.prepare(4, 2), timeout=1)
 
     assert not store.values
     assert coordinator.prepared_scale is None
@@ -167,6 +160,9 @@ def test_normalize_selected_shrink(monkeypatch):
         data_parallel_size=4,
         all2all_backend="allgather_reducescatter",
     )
+    for removed in ([0, 1, 2], [1, 2, 3]):
+        with pytest.raises(ValueError, match="at least two surviving DP ranks"):
+            normalize_removed_dp_ranks(config, 1, removed)
     assert normalize_removed_dp_ranks(config, 2, [2, 0]) == [0, 2]
     for backend in ("nixl_ep", "mooncake_ep"):
         config.all2all_backend = backend

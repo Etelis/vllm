@@ -53,6 +53,10 @@ def normalize_removed_dp_ranks(
         raise ValueError(
             "removed_dp_ranks must identify exactly the departing DP ranks"
         )
+    if new_size < 2:
+        raise ValueError(
+            "Selected rank removal requires at least two surviving DP ranks"
+        )
     removed = sorted(removed)
     if removed == list(range(new_size, old_size)):
         return None
@@ -687,13 +691,6 @@ class ExternalElasticEPScaleCoordinator:
             cur_data_parallel_size,
             new_data_parallel_size,
         )
-        if (
-            new_data_parallel_size == 1
-            and parallel_config.prefill_context_parallel_size == 1
-        ):
-            raise ValueError(
-                "External Elastic EP requires a target EP all-to-all group"
-            )
         if not parallel_config._coord_store_port:
             raise RuntimeError(
                 "External Elastic EP requires a runtime coordination store port."

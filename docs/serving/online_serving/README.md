@@ -208,8 +208,8 @@ Keep all participants alive until the resize succeeds. When the list includes
 rank 0, the lowest surviving rank hosts the new DP coordinator and rendezvous.
 For the next scale-up, point joining processes at that host with
 `--data-parallel-address`. The `nixl_ep` and `mooncake_ep` backends support
-removing a suffix of the DP group. With prefill context parallelism of one,
-keep at least two DP ranks so the target has an EP all-to-all group.
+removing a suffix of the DP group. Selected removal requires at least two
+surviving DP ranks.
 
 ## Process Checkpoint APIs
 
