@@ -20,6 +20,8 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
+    get_pcp_group,
+    get_tp_group,
     get_world_group,
 )
 from vllm.distributed.elastic_ep.standby_state import (
@@ -42,6 +44,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     get_ep_all2all_manager,
 )
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.eep_reconfigure import (
     make_eep_staged_quant_method,
 )
@@ -387,14 +390,19 @@ class ElasticEPScalingExecutor:
         )
 
     def _make_eep_moe_config(self, module, dp_group, ep_group):
-        moe_parallel_config = replace(
-            module.moe_config.moe_parallel_config,
-            dp_size=dp_group.world_size,
-            dp_rank=dp_group.rank_in_group,
-            ep_size=ep_group.world_size,
-            ep_rank=ep_group.rank_in_group,
-            use_ep=ep_group.world_size > 1,
+        parallel_config = self.worker.vllm_config.parallel_config
+        tp_size = get_tp_group().world_size
+        sp_size = tp_size if parallel_config.use_sequence_parallel_moe else 1
+        moe_parallel_config = FusedMoEParallelConfig.make(
+            tp_size_=tp_size,
+            pcp_size_=get_pcp_group().world_size,
+            dp_size_=dp_group.world_size,
+            sp_size_=sp_size,
+            vllm_parallel_config=parallel_config,
         )
+        # Staging uses the target groups while the serving groups are still active.
+        moe_parallel_config.dp_rank = dp_group.rank_in_group
+        moe_parallel_config.ep_rank = ep_group.rank_in_group
         return replace(
             module.moe_config,
             num_experts=module.moe_config.num_local_experts * ep_group.world_size,
