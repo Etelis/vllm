@@ -19,7 +19,6 @@ from vllm.logger import init_logger
 from vllm.v1.engine import (
     EEPNotificationType,
     ReconfigureDistributedRequest,
-    ReconfigureRankType,
 )
 from vllm.v1.engine.core import DPEngineCoreProc
 
@@ -423,28 +422,4 @@ class ElasticEPScalingState:
 
     def _update_parallel_config(self):
         assert self.reconfig_request is not None
-        reconfig_request = self.reconfig_request
-        parallel_config = self.vllm_config.parallel_config
-        parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank = reconfig_request.new_data_parallel_rank
-        if (
-            reconfig_request.new_data_parallel_rank_local
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank_local = (
-                reconfig_request.new_data_parallel_rank_local
-            )
-        parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
-        parallel_config._data_parallel_master_port_list = (
-            reconfig_request.new_data_parallel_master_port_list
-        )
-        parallel_config._coord_store_port = reconfig_request.coord_store_port
+        self.reconfig_request.update_parallel_config(self.vllm_config.parallel_config)

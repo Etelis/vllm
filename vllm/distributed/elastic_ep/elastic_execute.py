@@ -20,8 +20,6 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
-    get_pcp_group,
-    get_tp_group,
     get_world_group,
 )
 from vllm.distributed.elastic_ep.standby_state import (
@@ -44,7 +42,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     get_ep_all2all_manager,
 )
-from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.eep_reconfigure import (
     make_eep_staged_quant_method,
 )
@@ -54,7 +51,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
-from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
+from vllm.v1.engine import ReconfigureDistributedRequest
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
@@ -288,11 +285,8 @@ class ElasticEPScalingExecutor:
             coord_store_port=reconfig_request.coord_store_port,
             use_all2all=use_all2all,
             enable_eplb=parallel_config.enable_eplb,
-            global_rank=(
-                reconfig_request.new_data_parallel_rank * world_size
-                + get_world_group().rank % world_size
-                if reconfig_request.new_data_parallel_rank >= 0
-                else None
+            global_rank=reconfig_request.target_rank(
+                get_world_group().rank, world_size
             ),
         )
         standby_ep_group = get_standby_ep_group()
@@ -393,16 +387,13 @@ class ElasticEPScalingExecutor:
         )
 
     def _make_eep_moe_config(self, module, dp_group, ep_group):
-        parallel_config = self.worker.vllm_config.parallel_config
-        tp_size = get_tp_group().world_size
-        sp_size = tp_size if parallel_config.use_sequence_parallel_moe else 1
-        moe_parallel_config = FusedMoEParallelConfig.make(
-            tp_size_=tp_size,
-            pcp_size_=get_pcp_group().world_size,
-            dp_size_=dp_group.world_size,
-            sp_size_=sp_size,
-            vllm_parallel_config=parallel_config,
+        moe_parallel_config = replace(
+            module.moe_config.moe_parallel_config,
+            dp_size=dp_group.world_size,
             dp_rank=dp_group.rank_in_group,
+            ep_size=ep_group.world_size,
+            ep_rank=ep_group.rank_in_group,
+            use_ep=ep_group.world_size > 1,
         )
         return replace(
             module.moe_config,
@@ -512,36 +503,14 @@ class ElasticEPScalingExecutor:
         parallel_config = self.worker.vllm_config.parallel_config
         reconfig_request = self.reconfig_request
         assert reconfig_request is not None
-        new_dp_size = reconfig_request.new_data_parallel_size
         new_ep_size = get_ep_group().world_size
-
-        configs = [parallel_config]
+        reconfig_request.update_parallel_config(parallel_config)
         speculator = self.worker.model_runner.speculator
         if isinstance(speculator, DraftModelSpeculator):
             # A different draft DCP size creates a separate parallel config.
             draft = speculator.vllm_config.parallel_config
             if draft is not parallel_config:
-                configs.append(draft)
-        for config in configs:
-            config.data_parallel_size = new_dp_size
-            if (
-                reconfig_request.new_data_parallel_rank
-                != ReconfigureRankType.KEEP_CURRENT_RANK
-            ):
-                config.data_parallel_rank = reconfig_request.new_data_parallel_rank
-            if (
-                reconfig_request.new_data_parallel_rank_local
-                != ReconfigureRankType.KEEP_CURRENT_RANK
-            ):
-                config.data_parallel_rank_local = (
-                    reconfig_request.new_data_parallel_rank_local
-                )
-            config.data_parallel_master_ip = (
-                reconfig_request.new_data_parallel_master_ip
-            )
-            config.data_parallel_master_port = (
-                reconfig_request.new_data_parallel_master_port
-            )
+                reconfig_request.update_parallel_config(draft)
 
         # Reconfigure MoE modules with new EP size
         moe_modules = [

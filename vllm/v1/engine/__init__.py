@@ -26,6 +26,9 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
 
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
+
 # Type for pause_generation mode parameter.
 # - "abort": Abort all in-flight requests immediately (default).
 # - "wait": Wait for in-flight requests to complete before pausing.
@@ -419,6 +422,19 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     coord_store_port: int
     removed_dp_ranks: list[int] | None = None
     coordinator_addresses: tuple[str, str, str] | None = None
+
+    def update_parallel_config(self, config: "ParallelConfig") -> None:
+        config.data_parallel_size = self.new_data_parallel_size
+        if self.new_data_parallel_rank != ReconfigureRankType.KEEP_CURRENT_RANK:
+            config.data_parallel_rank = self.new_data_parallel_rank
+        if self.new_data_parallel_rank_local != ReconfigureRankType.KEEP_CURRENT_RANK:
+            config.data_parallel_rank_local = self.new_data_parallel_rank_local
+        config.data_parallel_master_ip = self.new_data_parallel_master_ip
+        config.data_parallel_master_port = self.new_data_parallel_master_port
+        config._data_parallel_master_port_list = (
+            self.new_data_parallel_master_port_list.copy()
+        )
+        config._coord_store_port = self.coord_store_port
 
     def target_rank(self, rank: int, ranks_per_dp: int = 1) -> int:
         """Dense rank in the target group, or -1 if its DP block retires."""

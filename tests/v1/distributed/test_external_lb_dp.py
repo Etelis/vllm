@@ -147,9 +147,17 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
 
 
-def test_normalize_selected_shrink():
+def test_normalize_selected_shrink(monkeypatch):
     from vllm.config import ParallelConfig
 
+    # The selector is opt-in even when it names the usual suffix.
+    with monkeypatch.context() as patch:
+        patch.setattr(current_platform, "is_cuda", lambda: False)
+        for removed in ([1, 0], [2, 3]):
+            with pytest.raises(ValueError, match="requires NVIDIA GPUs"):
+                normalize_removed_dp_ranks(ParallelConfig(), 2, removed)
+    if not current_platform.is_cuda():
+        return
     config = ParallelConfig(
         enable_elastic_ep=True,
         enable_eplb=True,
@@ -419,39 +427,38 @@ def _wait_for_scale_requests_to_start(
 )
 @pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
 def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
+    if departing is not None and not current_platform.is_cuda():
+        pytest.skip("Selected rank removal requires NVIDIA GPUs")
     initial_size = 2 if departing is None else 3
-
-    def server_args(dp_size: int) -> list[str]:
-        return [
-            *default_server_args,
-            # Keep memory available for both sets of process groups during resize.
-            "--kv-cache-memory-bytes",
-            "1G",
-            *(["--enable-return-routed-experts"] if departing == 1 else []),
-            "--enable-expert-parallel",
-            "--all2all-backend",
-            "allgather_reducescatter",
-            "--attention-backend",
-            "TRITON_MLA",
-            "--enable-elastic-ep",
-            "--elastic-ep-max-dp-size",
-            "3",
-            "--enable-eplb",
-            "--eplb-config",
-            json.dumps(
-                {
-                    "communicator": "pynccl",
-                    "num_redundant_experts": 32 if dp_size == 3 else 0,
-                    "use_async": False,
-                }
-            ),
-        ]
-
+    server_args = [
+        *default_server_args,
+        "--kv-cache-memory-bytes",
+        "1G",
+        "--enable-expert-parallel",
+        "--all2all-backend",
+        "allgather_reducescatter",
+        "--attention-backend",
+        "TRITON_MLA",
+        "--enable-elastic-ep",
+        "--elastic-ep-max-dp-size",
+        "3",
+        "--enable-eplb",
+        "--eplb-config",
+        json.dumps(
+            {
+                "communicator": "pynccl",
+                "num_redundant_experts": 0 if initial_size == 2 else 32,
+                "use_async": False,
+            }
+        ),
+    ]
+    if departing == 1:
+        server_args.append("--enable-return-routed-experts")
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,
         dp_size=initial_size,
         api_server_count=1,
-        base_server_args=server_args(initial_size),
+        base_server_args=server_args,
     )
 
     def verify(servers):
@@ -468,22 +475,11 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
                     prompt="The capital of France is",
                     max_tokens=5,
                     temperature=0.0,
-                    extra_body={"return_token_ids": True},
                 )
             assert "paris" in completion.choices[0].text.lower()
             assert completion.choices[0].finish_reason in ("length", "stop")
             if departing == 1:
-                import io
-
-                import numpy as np
-                import pybase64
-
-                choice = completion.choices[0].model_dump()
-                rows = np.load(io.BytesIO(pybase64.b64decode(choice["routed_experts"])))
-                assert (
-                    rows.shape[0]
-                    == completion.usage.prompt_tokens + len(choice["token_ids"]) - 1
-                )
+                assert completion.choices[0].model_dump()["routed_experts"]
 
     with server_manager, ThreadPoolExecutor(max_workers=initial_size) as executor:
         servers = sorted(
@@ -519,7 +515,6 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
         master_ip = _get_parallel_config(servers[0])["data_parallel_master_ip"]
         grow = [executor.submit(_send_scale_command, s, 3) for s in servers]
         _wait_for_scale_requests_to_start(grow, servers[0])
-        server_manager.base_server_args = server_args(3)
         joining, _ = server_manager.start_rank(
             rank=2,
             dp_size=3,

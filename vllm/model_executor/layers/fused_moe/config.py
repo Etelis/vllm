@@ -1196,7 +1196,6 @@ class FusedMoEParallelConfig:
         dp_size_: int,
         sp_size_: int,
         vllm_parallel_config: ParallelConfig,
-        dp_rank: int | None = None,
     ) -> "FusedMoEParallelConfig":
         """Determine MoE parallel configuration. Based on the input `tp_size_`,
         `dp_size_` and vllm's parallel config, determine what
@@ -1209,7 +1208,6 @@ class FusedMoEParallelConfig:
             sp_size_ (int): `sp_size` passed into the FusedMoEFactory constructor.
             vllm_parallel_config (ParallelConfig): vLLM's parallel config
                 object which contains the `enable_expert_parallel` flag.
-            dp_rank: DP rank in the target group. Defaults to the active DP rank.
 
         Examples:
             When there is no parallelism requested,
@@ -1279,8 +1277,7 @@ class FusedMoEParallelConfig:
         )
 
         dp_size = dp_size_
-        if dp_rank is None:
-            dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
+        dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
         pcp_size = pcp_size_
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
         tp_size, tp_rank = FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp(
