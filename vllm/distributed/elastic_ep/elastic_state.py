@@ -416,12 +416,7 @@ class ElasticEPScalingState:
         assert self.reconfig_request is not None and self.old_dp_group is not None
         self._collective_rpc(
             "elastic_ep_execute",
-            args=(
-                "commit_scale_down",
-                self.reconfig_request.new_data_parallel_size,
-                removing,
-                self.reconfig_request.removed_dp_ranks,
-            ),
+            args=("commit_scale_down", self.reconfig_request, removing),
         )
         if self.old_dp_group.rank() == 0:
             logger.info("[Elastic EP] EPLB reshuffle completed")

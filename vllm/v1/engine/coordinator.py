@@ -66,7 +66,10 @@ class DPCoordinator:
         logging_config: LoggingConfig | None = None,
     ):
         dp_size = parallel_config.data_parallel_size
-        assert dp_size > 1 or parallel_config.enable_elastic_ep
+        assert dp_size > 1 or (
+            parallel_config.enable_elastic_ep
+            and parallel_config.prefill_context_parallel_size > 1
+        )
 
         host = parallel_config.data_parallel_master_ip
 

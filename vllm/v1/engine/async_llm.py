@@ -1449,36 +1449,13 @@ class AsyncLLM(EngineClient):
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
         if removed_dp_ranks is not None:
-            from vllm.distributed.elastic_ep.shrink import scale_down_rank_mapping
-
-            if not (
-                parallel_config.enable_elastic_ep
-                and parallel_config.data_parallel_external_lb
-            ):
-                raise ValueError("Selected rank removal requires external Elastic EP")
-            if parallel_config.data_parallel_size_local != 1:
-                raise ValueError(
-                    "Selected rank removal requires one DP rank per frontend"
-                )
-            scale_down_rank_mapping(
-                old_data_parallel_size, new_data_parallel_size, removed_dp_ranks
+            from vllm.distributed.elastic_ep.external_elastic_ep import (
+                normalize_removed_dp_ranks,
             )
-            removed_dp_ranks = sorted(removed_dp_ranks)
-            if removed_dp_ranks == list(
-                range(new_data_parallel_size, old_data_parallel_size)
-            ):
-                removed_dp_ranks = None
-            elif (
-                new_data_parallel_size == 1
-                and parallel_config.prefill_context_parallel_size == 1
-            ):
-                raise ValueError(
-                    "Selected rank removal requires a target EP all-to-all group"
-                )
-            elif parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep"):
-                raise ValueError(
-                    "This persistent-buffer backend requires suffix removal"
-                )
+
+            removed_dp_ranks = normalize_removed_dp_ranks(
+                parallel_config, new_data_parallel_size, removed_dp_ranks
+            )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",

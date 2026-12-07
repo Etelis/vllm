@@ -41,6 +41,9 @@ async def scale_elastic_ep(raw_request: Request):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail="Invalid JSON format") from e
 
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
 
@@ -49,25 +52,20 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="new_data_parallel_size is required"
         )
 
-    if not isinstance(new_data_parallel_size, int) or new_data_parallel_size <= 0:
+    if type(new_data_parallel_size) is not int or new_data_parallel_size <= 0:
         raise HTTPException(
             status_code=400,
             detail="new_data_parallel_size must be a positive integer",
         )
 
-    if not isinstance(drain_timeout, int) or drain_timeout <= 0:
+    if type(drain_timeout) is not int or drain_timeout <= 0:
         raise HTTPException(
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
     removed = body.get("removed_dp_ranks")
-    if "removed_dp_ranks" in body and (
-        not isinstance(removed, list)
-        or not removed
-        or any(type(rank) is not int or rank < 0 for rank in removed)
-        or len(set(removed)) != len(removed)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid removed_dp_ranks")
+    if "removed_dp_ranks" in body and not isinstance(removed, list):
+        raise HTTPException(status_code=400, detail="removed_dp_ranks must be a list")
     client = engine_client(raw_request)
     try:
         if removed is None:

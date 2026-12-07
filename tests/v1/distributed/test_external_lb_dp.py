@@ -19,6 +19,7 @@ import requests
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    normalize_removed_dp_ranks,
 )
 from vllm.platforms import current_platform
 
@@ -95,17 +96,24 @@ def test_external_elastic_ep_calculates_target_expert_redundancy():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dp_rank", range(4))
-async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
-    """Validate expert capacity on every rank before waiting for an epoch."""
+@pytest.mark.parametrize(
+    ("target", "redundancy", "error"),
+    [(2, 0, "cannot retain all model experts"), (1, 384, "target EP all-to-all group")],
+)
+async def test_validate_shrink_on_every_rank(
+    dp_rank, target, redundancy, error, monkeypatch
+):
+    """Reject an unsupported target before publishing or waiting for an epoch."""
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
             parallel_config=SimpleNamespace(
                 data_parallel_rank=dp_rank,
                 elastic_ep_max_dp_size=4,
+                prefill_context_parallel_size=1,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
-                eplb_config=SimpleNamespace(num_redundant_experts=0),
+                eplb_config=SimpleNamespace(num_redundant_experts=redundancy),
             ),
         )
     )
@@ -115,8 +123,8 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
         "vllm.distributed.utils.get_cached_tcp_store_client", lambda *args: store
     )
 
-    with pytest.raises(ValueError, match="cannot retain all model experts"):
-        await asyncio.wait_for(coordinator.prepare(4, 2), timeout=1)
+    with pytest.raises(ValueError, match=error):
+        await asyncio.wait_for(coordinator.prepare(4, target), timeout=1)
 
     assert not store.values
     assert coordinator.prepared_scale is None
@@ -139,14 +147,36 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
 
 
-def test_selected_shrink_preserves_ep_lane_order():
-    from vllm.distributed.elastic_ep.shrink import scale_down_rank_mapping
+def test_normalize_selected_shrink():
+    config = SimpleNamespace(
+        enable_elastic_ep=True,
+        data_parallel_external_lb=True,
+        data_parallel_size_local=1,
+        data_parallel_size=4,
+        all2all_backend="allgather_reducescatter",
+    )
+    assert normalize_removed_dp_ranks(config, 2, [2, 0]) == [0, 2]
+    for backend in ("nixl_ep", "mooncake_ep"):
+        config.all2all_backend = backend
+        assert normalize_removed_dp_ranks(config, 2, [3, 2]) is None
+        with pytest.raises(ValueError, match="requires suffix removal"):
+            normalize_removed_dp_ranks(config, 2, [0, 2])
 
-    mapping = scale_down_rank_mapping(4, 2, [2, 0], ep_ranks_per_dp_rank=2)
-    assert list(mapping.values()) == [-1, -1, 0, 1, -1, -1, 2, 3]
-    for invalid in ([1], [1, 1], [0, 4], [-1, 2]):
-        with pytest.raises(ValueError, match="removed_dp_ranks"):
-            scale_down_rank_mapping(4, 2, invalid)
+
+def test_selected_shrink_preserves_ep_lane_order():
+    from vllm.v1.engine import ReconfigureDistributedRequest
+
+    request = ReconfigureDistributedRequest(
+        new_data_parallel_size=2,
+        new_data_parallel_rank=-1,
+        new_data_parallel_rank_local=-1,
+        new_data_parallel_master_ip="localhost",
+        new_data_parallel_master_port=0,
+        new_data_parallel_master_port_list=[],
+        coord_store_port=0,
+        removed_dp_ranks=[0, 2],
+    )
+    assert [request.target_rank(r, 2) for r in range(8)] == [-1, -1, 0, 1, -1, -1, 2, 3]
 
 
 class ExternalLBServerManager:
@@ -349,6 +379,7 @@ def _send_scale_command(
 def _wait_for_scale_requests_to_start(
     scale_requests: list[Future[requests.Response]],
     leader: RemoteOpenAIServer,
+    target_size: int = 3,
     timeout: float = 30,
 ) -> None:
     deadline = time.monotonic() + timeout
@@ -365,7 +396,7 @@ def _wait_for_scale_requests_to_start(
         status.raise_for_status()
         if (
             status.json()["phase"] == "preparing"
-            and status.json()["requested_data_parallel_size"] == 3
+            and status.json()["requested_data_parallel_size"] == target_size
         ):
             return
         time.sleep(0.1)
@@ -441,6 +472,15 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
             (s for s, _ in server_manager.servers),
             key=lambda s: _get_parallel_config(s)["data_parallel_rank"],
         )
+        if departing == 1:
+            # Delay the disagreeing rank until the leader has published its epoch.
+            conflicting = [
+                executor.submit(_send_scale_command, servers[r], 2, [1]) for r in (0, 2)
+            ]
+            _wait_for_scale_requests_to_start(conflicting, servers[0], target_size=2)
+            assert _send_scale_command(servers[1], 2, [2]).status_code == 400
+            for request in conflicting:
+                assert request.result(timeout=30).status_code >= 400
         if departing is not None:
             verify(servers)
             shrink = [

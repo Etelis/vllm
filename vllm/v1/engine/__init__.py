@@ -420,17 +420,15 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     removed_dp_ranks: list[int] | None = None
     coordinator_addresses: tuple[str, str, str] | None = None
 
-    def target_dp_rank(self, old_rank: int) -> int:
+    def target_rank(self, rank: int, ranks_per_dp: int = 1) -> int:
+        """Dense rank in the target group, or -1 if its DP block retires."""
+        dp_rank = rank // ranks_per_dp
         removed = self.removed_dp_ranks
         if removed is None:
-            return (
-                old_rank
-                if old_rank < self.new_data_parallel_size
-                else ReconfigureRankType.SHUTDOWN_CURRENT_RANK
-            )
-        if old_rank in removed:
-            return ReconfigureRankType.SHUTDOWN_CURRENT_RANK
-        return old_rank - sum(rank < old_rank for rank in removed)
+            return rank if dp_rank < self.new_data_parallel_size else -1
+        if dp_rank in removed:
+            return -1
+        return rank - ranks_per_dp * sum(r < dp_rank for r in removed)
 
 
 class ReconfigureRankType(enum.IntEnum):

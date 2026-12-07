@@ -643,11 +643,19 @@ class ElasticEPScalingExecutor:
 
     def commit_scale_down(
         self,
-        new_dp_size: int,
+        request: ReconfigureDistributedRequest,
         removing: bool,
-        removed_dp_ranks: list[int] | None = None,
     ) -> None:
-        self.perform_scale_down_eplb_reshuffle(new_dp_size, removed_dp_ranks)
+        eplb_state = self.worker.model_runner.eplb_state
+        if eplb_state is not None:
+            eplb_state.drain_async()
+        ep_size = get_ep_group().world_size
+        ranks_per_dp = ep_size // get_dp_group().world_size
+        self._perform_eplb_reshuffle(
+            rank_mapping={
+                r: request.target_rank(r, ranks_per_dp) for r in range(ep_size)
+            }
+        )
         if removing:
             self.switch_and_remove()
         else:
@@ -658,27 +666,6 @@ class ElasticEPScalingExecutor:
                 # Reuse path skips warm_and_capture; warm the deferred groups here.
                 self._warm_target_groups(get_dp_group(), get_ep_group())
             self._start_group_cleanup(retired_groups)
-
-    def perform_scale_down_eplb_reshuffle(
-        self, new_dp_size: int, removed_dp_ranks: list[int] | None = None
-    ) -> None:
-        from vllm.distributed.elastic_ep.shrink import scale_down_rank_mapping
-
-        eplb_state = self.worker.model_runner.eplb_state
-        if eplb_state is not None:
-            eplb_state.drain_async()
-        parallel_config = self.worker.vllm_config.parallel_config
-        dp_size = parallel_config.data_parallel_size
-        ep_size = get_ep_group().world_size
-        if ep_size % dp_size:
-            raise ValueError("EP group cannot be divided into equal DP blocks")
-        rank_mapping = scale_down_rank_mapping(
-            dp_size,
-            new_dp_size,
-            removed_dp_ranks,
-            ep_ranks_per_dp_rank=ep_size // dp_size,
-        )
-        self._perform_eplb_reshuffle(rank_mapping=rank_mapping)
 
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
