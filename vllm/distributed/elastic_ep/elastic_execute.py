@@ -519,6 +519,8 @@ class ElasticEPScalingExecutor:
             draft = speculator.vllm_config.parallel_config
             if draft is not parallel_config:
                 reconfig_request.update_parallel_config(draft)
+            speculator.dp_size = draft.data_parallel_size
+            speculator.dp_rank = draft.data_parallel_rank
 
         # Reconfigure MoE modules with new EP size
         moe_modules = [

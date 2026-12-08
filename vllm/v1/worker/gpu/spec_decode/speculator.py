@@ -217,6 +217,8 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         # DP configuration
+        self.dp_size = vllm_config.parallel_config.data_parallel_size
+        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         if vllm_config.parallel_config.use_ubatching:
             # A microbatched target forward builds only per-microbatch metadata.
@@ -280,14 +282,6 @@ class DraftModelSpeculator(BaseSpeculator):
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
-
-    @property
-    def dp_size(self) -> int:
-        return self.vllm_config.parallel_config.data_parallel_size
-
-    @property
-    def dp_rank(self) -> int:
-        return self.vllm_config.parallel_config.data_parallel_rank
 
     @property
     def max_model_len(self) -> int:

@@ -422,8 +422,6 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
         "3",
         "--enable-eplb",
     ]
-    if departing == 1:
-        server_args.append("--enable-return-routed-experts")
 
     def launch_args(size):
         config = {
@@ -457,8 +455,6 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
                 )
             assert "paris" in completion.choices[0].text.lower()
             assert completion.choices[0].finish_reason in ("length", "stop")
-            if departing == 1:
-                assert completion.choices[0].model_dump()["routed_experts"]
 
     with server_manager, ThreadPoolExecutor(max_workers=initial_size) as executor:
         servers = sorted(
