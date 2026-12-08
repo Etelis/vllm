@@ -149,4 +149,6 @@ steps:
       - vllm/compilation/
       - tests/distributed/
       - vllm/platforms/rocm.py
-      - tests/v1/distributed/test_external_lb_dp.py
+      commands:
+      - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+      - pytest -v -s tests/distributed/test_elastic_ep.py
