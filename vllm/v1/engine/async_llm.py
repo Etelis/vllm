@@ -1453,8 +1453,16 @@ class AsyncLLM(EngineClient):
                 normalize_removed_dp_ranks,
             )
 
+            if not (
+                parallel_config.enable_elastic_ep
+                and parallel_config.data_parallel_external_lb
+            ):
+                raise ValueError("Selected rank removal requires external Elastic EP")
             removed_dp_ranks = normalize_removed_dp_ranks(
-                parallel_config, new_data_parallel_size, removed_dp_ranks
+                old_data_parallel_size,
+                new_data_parallel_size,
+                removed_dp_ranks,
+                parallel_config.all2all_backend,
             )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
@@ -1468,7 +1476,8 @@ class AsyncLLM(EngineClient):
         if (
             new_data_parallel_size > old_data_parallel_size
             and self.log_stats
-            and not parallel_config.data_parallel_external_lb
+            # A compacted engine can still emit a higher launch index.
+            and parallel_config.data_parallel_index < new_data_parallel_size
         ):
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we

@@ -41,9 +41,6 @@ async def scale_elastic_ep(raw_request: Request):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail="Invalid JSON format") from e
 
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Expected a JSON object")
-
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
 
@@ -52,13 +49,13 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="new_data_parallel_size is required"
         )
 
-    if type(new_data_parallel_size) is not int or new_data_parallel_size <= 0:
+    if not isinstance(new_data_parallel_size, int) or new_data_parallel_size <= 0:
         raise HTTPException(
             status_code=400,
             detail="new_data_parallel_size must be a positive integer",
         )
 
-    if type(drain_timeout) is not int or drain_timeout <= 0:
+    if not isinstance(drain_timeout, int) or drain_timeout <= 0:
         raise HTTPException(
             status_code=400, detail="drain_timeout must be a positive integer"
         )

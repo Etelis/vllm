@@ -15,7 +15,6 @@ import msgspec.msgpack
 import zmq
 
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import (
     EEPNotificationType,
@@ -26,7 +25,6 @@ from vllm.v1.engine.utils import EngineHandshakeMetadata, EngineZmqAddresses
 from vllm.v1.utils import get_engine_client_zmq_addr
 
 if TYPE_CHECKING:
-    from vllm.config import ParallelConfig
     from vllm.v1.engine.coordinator import DPCoordinator
     from vllm.v1.engine.core_client import DPAsyncMPClient
 
@@ -35,15 +33,8 @@ POLL_BACKOFF_STEPS_S = (0.1, 0.2, 0.4, 0.8)
 
 
 def normalize_removed_dp_ranks(
-    config: "ParallelConfig", new_size: int, removed: list[int]
+    old_size: int, new_size: int, removed: list[int], all2all_backend: str
 ) -> list[int] | None:
-    if not current_platform.is_cuda():
-        raise ValueError("Selected rank removal requires NVIDIA GPUs")
-    if not (config.enable_elastic_ep and config.data_parallel_external_lb):
-        raise ValueError("Selected rank removal requires external Elastic EP")
-    if config.data_parallel_size_local != 1:
-        raise ValueError("Selected rank removal requires one DP rank per frontend")
-    old_size = config.data_parallel_size
     if (
         not 0 < new_size < old_size
         or len(removed) != old_size - new_size
@@ -60,7 +51,7 @@ def normalize_removed_dp_ranks(
     removed = sorted(removed)
     if removed == list(range(new_size, old_size)):
         return None
-    if config.all2all_backend in ("nixl_ep", "mooncake_ep"):
+    if all2all_backend in ("nixl_ep", "mooncake_ep"):
         raise ValueError("This persistent-buffer backend requires suffix removal")
     return removed
 
@@ -738,7 +729,7 @@ class ExternalElasticEPScaleCoordinator:
                 raise ValueError(
                     "Ranks supplied different removed_dp_ranks for this resize"
                 )
-            if not scale_up and current_platform.is_cuda():
+            if not scale_up:
                 # A disagreement must fail before any engine joins a standby group.
                 control_store.set(self.key(epoch, "membership", dp_rank), b"1")
                 await self._wait_for_keys(

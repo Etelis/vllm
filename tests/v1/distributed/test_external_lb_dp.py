@@ -140,35 +140,19 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
 
 
-def test_normalize_selected_shrink(monkeypatch):
-    from vllm.config import ParallelConfig
-
-    # The selector is opt-in even when it names the usual suffix.
-    with monkeypatch.context() as patch:
-        patch.setattr(current_platform, "is_cuda", lambda: False)
-        for removed in ([1, 0], [2, 3]):
-            with pytest.raises(ValueError, match="requires NVIDIA GPUs"):
-                normalize_removed_dp_ranks(ParallelConfig(), 2, removed)
-    if not current_platform.is_cuda():
-        return
-    config = ParallelConfig(
-        enable_elastic_ep=True,
-        enable_eplb=True,
-        enable_expert_parallel=True,
-        data_parallel_external_lb=True,
-        data_parallel_size_local=1,
-        data_parallel_size=4,
-        all2all_backend="allgather_reducescatter",
-    )
+def test_normalize_selected_shrink():
+    backend = "allgather_reducescatter"
     for removed in ([0, 1, 2], [1, 2, 3]):
         with pytest.raises(ValueError, match="at least two surviving DP ranks"):
-            normalize_removed_dp_ranks(config, 1, removed)
-    assert normalize_removed_dp_ranks(config, 2, [2, 0]) == [0, 2]
+            normalize_removed_dp_ranks(4, 1, removed, backend)
+    for removed in ([1], [1, 1], [-1, 2], [0, 4], [False, 2]):
+        with pytest.raises(ValueError, match="exactly the departing DP ranks"):
+            normalize_removed_dp_ranks(4, 2, removed, backend)
+    assert normalize_removed_dp_ranks(4, 2, [2, 0], backend) == [0, 2]
     for backend in ("nixl_ep", "mooncake_ep"):
-        config.all2all_backend = backend
-        assert normalize_removed_dp_ranks(config, 2, [3, 2]) is None
+        assert normalize_removed_dp_ranks(4, 2, [3, 2], backend) is None
         with pytest.raises(ValueError, match="requires suffix removal"):
-            normalize_removed_dp_ranks(config, 2, [0, 2])
+            normalize_removed_dp_ranks(4, 2, [0, 2], backend)
 
 
 def test_selected_shrink_preserves_ep_lane_order():
@@ -423,8 +407,6 @@ def _wait_for_scale_requests_to_start(
 )
 @pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
 def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
-    if departing is not None and not current_platform.is_cuda():
-        pytest.skip("Selected rank removal requires NVIDIA GPUs")
     initial_size = 2 if departing is None else 3
     server_args = [
         *default_server_args,

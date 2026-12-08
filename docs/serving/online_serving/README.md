@@ -198,9 +198,8 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 
-On NVIDIA GPUs with external load balancing and one DP rank per frontend, send
-the same `POST /scale_elastic_ep` to every current DP rank. To remove rank 1
-from a three-rank group, use
+With external load balancing, send the same `POST /scale_elastic_ep` to every
+current DP rank. To remove rank 1 from a three-rank group, use
 `{"new_data_parallel_size": 2, "removed_dp_ranks": [1]}`. Ranks 0 and 2 become
 ranks 0 and 1. Omitting `removed_dp_ranks` removes the highest ranks first.
 
