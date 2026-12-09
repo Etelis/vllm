@@ -145,6 +145,25 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [None, (0, 1, 2)])
+async def test_external_prepare_rejects_growth_above_maximum(slots):
+    from unittest.mock import Mock
+
+    from vllm.config import ParallelConfig
+    from vllm.v1.engine.core_client import DPAsyncMPClient
+
+    client = Mock(spec=DPAsyncMPClient)
+    client.vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(
+            data_parallel_size=2, distributed_executor_backend="mp"
+        )
+    )
+    with pytest.raises(ValueError, match="--elastic-ep-max-dp-size is 2"):
+        await DPAsyncMPClient.prepare_elastic_ep(client, 3, slots)
+    client._get_external_eep_coordinator.assert_not_called()
+
+
 def test_normalize_selected_shrink():
     slots = (0, 1, 2, 3)
     with pytest.raises(ValueError, match="at least two surviving DP ranks"):
@@ -295,6 +314,7 @@ class ExternalLBServerManager:
         dp_size: int | None = None,
         elastic_ep_scale_up_launch: bool = False,
         slot: int | None = None,
+        auto_rank: bool = False,
         master_ip: str | None = None,
     ) -> tuple[RemoteOpenAIServer, list[str]]:
         """Start one externally managed DP rank."""
@@ -307,7 +327,7 @@ class ExternalLBServerManager:
                 str(dp_size),
                 *(
                     ["--data-parallel-external-lb"]
-                    if elastic_ep_scale_up_launch
+                    if auto_rank
                     else ["--data-parallel-rank", str(rank)]
                 ),
                 "--data-parallel-size-local",
@@ -622,6 +642,7 @@ def test_external_lb_elastic_ep_scale_up(
             rank=2,
             dp_size=3,
             slot=departing,
+            auto_rank=departing is not None,
             master_ip=master_ip,
             elastic_ep_scale_up_launch=True,
         )

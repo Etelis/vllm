@@ -2435,9 +2435,6 @@ class EngineCoreProc(EngineCore):
                     # Don't reuse buffer for coordinator message
                     # which will be very small.
                     assert coord_socket is not None
-                    config = self.vllm_config.parallel_config
-                    if config.enable_elastic_ep and config.data_parallel_external_lb:
-                        outputs.engine_index = config.data_parallel_group_rank
                     coord_socket.send_multipart(encoder.encode(outputs))
                     continue
 
@@ -2854,7 +2851,9 @@ class DPEngineCoreProc(EngineCoreProc):
             if self.ignore_start_dp_wave:
                 return
             new_wave, exclude_eng_index = request
-            if exclude_eng_index != self.dp_rank and (new_wave >= self.current_wave):
+            if exclude_eng_index != self.engine_index and (
+                new_wave >= self.current_wave
+            ):
                 self.current_wave = new_wave
                 if not self.engines_running:
                     logger.debug(

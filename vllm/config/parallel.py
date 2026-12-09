@@ -621,6 +621,13 @@ class ParallelConfig:
             else self._eep_group_rank
         )
 
+    def validate_elastic_ep_size(self, new_size: int) -> None:
+        if new_size > self.elastic_ep_max_dp_size:
+            raise ValueError(
+                f"Cannot scale to data_parallel_size {new_size}; "
+                f"--elastic-ep-max-dp-size is {self.elastic_ep_max_dp_size}."
+            )
+
     def set_eep_membership(self, slots: tuple[int, ...], group_rank: int) -> None:
         self._eep_slots = slots
         self._eep_group_rank = group_rank

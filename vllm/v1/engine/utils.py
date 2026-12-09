@@ -1315,7 +1315,7 @@ def launch_core_engines(
     if (
         dp_size > 1
         and not offline_mode
-        and parallel_config.data_parallel_group_rank == 0
+        and dp_rank == 0
         and local_engine_count > 0
         and not parallel_config.enable_elastic_ep
     ):

@@ -206,7 +206,7 @@ class ElasticEPScalingExecutor:
             raise RuntimeError("Another Elastic EP async method is active")
         if args and isinstance(args[0], ReconfigureDistributedRequest):
             self.reconfig_request = args[0]
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
         done_key = f"eep_async/{execute_method}/{dp_rank}/{self.worker.rank}"
         self._async_future = self._async_executor.submit(
             self._run_async, execute_method, *args, **kwargs
