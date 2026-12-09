@@ -5,6 +5,9 @@ import multiprocessing
 import multiprocessing.connection
 import time
 import weakref
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import msgspec.msgpack
 import zmq
@@ -13,9 +16,12 @@ from vllm.config import LoggingConfig, ParallelConfig
 from vllm.logger import configure_logging, init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context, set_process_title
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType, UtilityOutput
 from vllm.v1.serial_utils import MsgpackDecoder
 from vllm.v1.utils import get_engine_client_zmq_addr, shutdown
+
+if TYPE_CHECKING:
+    from vllm.v1.engine.core import EngineCoreProc
 
 logger = init_logger(__name__)
 
@@ -142,6 +148,66 @@ class DPCoordinator:
         """Shutdown coordinator process with configurable timeout."""
         if self._finalizer.detach() is not None:
             shutdown([self.proc], timeout=timeout)
+
+
+@dataclass
+class CoordinatorReconnect:
+    output_address: str
+    done: Future[None] = field(default_factory=Future)
+
+    @classmethod
+    def switch_input(
+        cls,
+        core: "EngineCoreProc",
+        socket: zmq.Socket,
+        poller: zmq.Poller,
+        client_index: int,
+        call_id: int,
+        input_address: str,
+        output_address: str,
+        stats_address: str,
+    ) -> zmq.Socket:
+        def reconnect() -> Future[None]:
+            nonlocal socket
+            subscriber = make_zmq_socket(
+                socket.context, input_address, zmq.XSUB, linger=0
+            )
+            try:
+                subscriber.send(b"\x01")
+                if not subscriber.poll(600_000) or subscriber.recv() != b"READY":
+                    raise TimeoutError("Successor DP coordinator did not become ready")
+            except BaseException:
+                subscriber.close()
+                raise
+            poller.unregister(socket)
+            socket.close(linger=0)
+            socket = subscriber
+            poller.register(socket, zmq.POLLIN)
+            core.addresses.coordinator_input = input_address
+            core.addresses.coordinator_output = output_address
+            core.frontend_stats_publish_address = stats_address
+            change = cls(output_address)
+            core.output_queue.put_nowait(change)
+            return change.done
+
+        core._invoke_utility_method(
+            "reconnect_eep_coordinator",
+            reconnect,
+            UtilityOutput(call_id),
+            lambda out: core.output_queue.put_nowait(
+                (client_index, EngineCoreOutputs(utility_output=out))
+            ),
+        )
+        return socket
+
+    def switch_output(self, socket: zmq.Socket) -> None:
+        try:
+            socket.disconnect(socket.getsockopt_string(zmq.LAST_ENDPOINT))
+            socket.connect(self.output_address)
+        except Exception as exc:
+            self.done.set_exception(exc)
+        else:
+            self.done.set_result(None)
 
 
 class EngineState:

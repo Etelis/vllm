@@ -26,6 +26,9 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
 
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
+
 # Type for pause_generation mode parameter.
 # - "abort": Abort all in-flight requests immediately (default).
 # - "wait": Wait for in-flight requests to complete before pausing.
@@ -417,6 +420,40 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port: int
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
+    coordinator_addresses: tuple[str, str, str] | None = None
+
+    old_dp_slots: tuple[int, ...] = ()
+    new_dp_slots: tuple[int, ...] = ()
+
+    def update_parallel_config(self, config: "ParallelConfig") -> None:
+        config.data_parallel_size = self.new_data_parallel_size
+        if (
+            self.new_dp_slots
+            and self.new_data_parallel_rank != ReconfigureRankType.SHUTDOWN_CURRENT_RANK
+        ):
+            config.set_eep_membership(
+                self.new_dp_slots, self.new_dp_slots.index(config.data_parallel_rank)
+            )
+        elif self.new_data_parallel_rank != ReconfigureRankType.KEEP_CURRENT_RANK:
+            config.data_parallel_rank = self.new_data_parallel_rank
+        if self.new_data_parallel_rank_local != ReconfigureRankType.KEEP_CURRENT_RANK:
+            config.data_parallel_rank_local = self.new_data_parallel_rank_local
+        config.data_parallel_master_ip = self.new_data_parallel_master_ip
+        config.data_parallel_master_port = self.new_data_parallel_master_port
+        config._data_parallel_master_port_list = (
+            self.new_data_parallel_master_port_list.copy()
+        )
+        config._coord_store_port = self.coord_store_port
+
+    def target_rank(self, rank: int, ranks_per_dp: int = 1) -> int:
+        """Dense rank in the target group, or -1 if its DP block retires."""
+        dp_rank = rank // ranks_per_dp
+        if self.old_dp_slots:
+            slot = self.old_dp_slots[dp_rank]
+            if slot not in self.new_dp_slots:
+                return -1
+            return self.new_dp_slots.index(slot) * ranks_per_dp + rank % ranks_per_dp
+        return rank if dp_rank < self.new_data_parallel_size else -1
 
 
 class ReconfigureRankType(enum.IntEnum):

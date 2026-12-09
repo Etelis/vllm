@@ -264,8 +264,7 @@ class ParallelConfig:
     the engine-args layer to signal that data parallelism was specified
     externally (see `ParallelConfig.__post_init__`)."""
     data_parallel_rank: int = Field(default=0, ge=0)
-    """Rank of the data parallel group. The runtime check at
-    `__post_init__` further bounds this by `data_parallel_size`."""
+    """Stable DP rank ID. External EEP can leave inactive slots between ranks."""
     data_parallel_rank_local: int | None = None
     """Local rank of the data parallel group, set only in SPMD mode."""
     data_parallel_master_ip: str = "127.0.0.1"
@@ -608,6 +607,32 @@ class ParallelConfig:
     _allow_auto_resolve_cp_interleave_size: bool = True
     """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
+    _eep_slots: tuple[int, ...] = ()
+    """Active external EEP slots in collective rank order."""
+    _eep_group_rank: int | None = None
+    """Position of this DP worker in the current EEP collective group."""
+
+    @property
+    def data_parallel_group_rank(self) -> int:
+        """Position in this generation's dense collective groups."""
+        return (
+            self.data_parallel_rank
+            if self._eep_group_rank is None
+            else self._eep_group_rank
+        )
+
+    def validate_elastic_ep_size(self, new_size: int) -> None:
+        if new_size > self.elastic_ep_max_dp_size:
+            raise ValueError(
+                f"Cannot scale to data_parallel_size {new_size}; "
+                f"--elastic-ep-max-dp-size is {self.elastic_ep_max_dp_size}."
+            )
+
+    def set_eep_membership(self, slots: tuple[int, ...], group_rank: int) -> None:
+        self._eep_slots = slots
+        self._eep_group_rank = group_rank
+        self.data_parallel_rank = self.data_parallel_index = slots[group_rank]
+
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
     and not overridden for dense models."""
@@ -910,7 +935,7 @@ class ParallelConfig:
         )
 
         key = "dp_master_port"
-        if self.data_parallel_rank == 0:
+        if self.data_parallel_group_rank == 0:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.bind((self.data_parallel_master_ip, 0))
             s.listen()
@@ -957,7 +982,7 @@ class ParallelConfig:
                 return stateless_init_torch_distributed_process_group(
                     self.data_parallel_master_ip,
                     port,
-                    self.data_parallel_rank,
+                    self.data_parallel_group_rank,
                     self.data_parallel_size,
                     backend="gloo",
                     return_store=return_store,
@@ -1172,6 +1197,8 @@ class ParallelConfig:
             "data_parallel_rank_local",
             "data_parallel_size_local",
             "data_parallel_index",
+            "_eep_slots",
+            "_eep_group_rank",
             "data_parallel_backend",
             "data_parallel_external_lb",
             "data_parallel_hybrid_lb",
@@ -1270,7 +1297,15 @@ class ParallelConfig:
                     self._data_parallel_master_port_list.pop()
                 )
 
-            if not (0 <= self.data_parallel_rank < self.data_parallel_size):
+            if self._eep_slots:
+                if (
+                    len(self._eep_slots) != self.data_parallel_size
+                    or self._eep_group_rank is None
+                    or not 0 <= self._eep_group_rank < self.data_parallel_size
+                    or self._eep_slots[self._eep_group_rank] != self.data_parallel_rank
+                ):
+                    raise ValueError("Invalid Elastic EP membership")
+            elif not (0 <= self.data_parallel_rank < self.data_parallel_size):
                 raise ValueError(
                     f"data_parallel_rank ({self.data_parallel_rank})"
                     f" must be in the range [0, {self.data_parallel_size})"

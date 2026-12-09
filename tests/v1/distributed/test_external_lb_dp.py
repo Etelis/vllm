@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 import os
 import threading
 import time
@@ -14,10 +15,12 @@ import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
 import requests
+import torch
 
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    target_dp_slots,
 )
 from vllm.platforms import current_platform
 
@@ -51,6 +54,7 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
+                _eep_slots=(),
                 data_parallel_master_port=12345,
                 _data_parallel_master_port_list=[12346, 12347],
             )
@@ -62,7 +66,9 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     monkeypatch.setattr(
         coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
     )
-    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(control_store, 2, 3)
+    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        control_store, 2, 3, (0, 1, 2)
+    )
 
     for store in (control_store, reconfig_store):
         # DictStore preserves insertion order: metadata must precede the epoch.
@@ -101,6 +107,7 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
             parallel_config=SimpleNamespace(
                 data_parallel_rank=dp_rank,
+                data_parallel_group_rank=dp_rank,
                 elastic_ep_max_dp_size=4,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
@@ -115,7 +122,7 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
     )
 
     with pytest.raises(ValueError, match="cannot retain all model experts"):
-        await asyncio.wait_for(coordinator.prepare(4, 2), timeout=1)
+        await asyncio.wait_for(coordinator.prepare(4, 2, (0, 1)), timeout=1)
 
     assert not store.values
     assert coordinator.prepared_scale is None
@@ -136,6 +143,121 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 
     with pytest.raises(RuntimeError, match="scale failed"):
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [None, (0, 1, 2)])
+async def test_external_prepare_rejects_growth_above_maximum(slots):
+    from unittest.mock import Mock
+
+    from vllm.config import ParallelConfig
+    from vllm.v1.engine.core_client import DPAsyncMPClient
+
+    client = Mock(spec=DPAsyncMPClient)
+    client.vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(
+            data_parallel_size=2, distributed_executor_backend="mp"
+        )
+    )
+    with pytest.raises(ValueError, match="--elastic-ep-max-dp-size is 2"):
+        await DPAsyncMPClient.prepare_elastic_ep(client, 3, slots)
+    client._get_external_eep_coordinator.assert_not_called()
+
+
+def test_normalize_selected_shrink():
+    slots = (0, 1, 2, 3)
+    with pytest.raises(ValueError, match="at least two surviving DP ranks"):
+        target_dp_slots(slots, 1, [1, 2, 3], "allgather_reducescatter")
+    for removed in ([1], [1, 1], [-1, 2], [0, 4], [False, 2]):
+        with pytest.raises(ValueError, match="exactly the departing DP ranks"):
+            target_dp_slots(slots, 2, removed, "allgather_reducescatter")
+    assert target_dp_slots(slots, 2, [2, 0], "allgather_reducescatter") == (1, 3)
+    assert target_dp_slots(slots, 2, [3, 2], "allgather_reducescatter") == (0, 1)
+    assert target_dp_slots((2, 3, 0, 1), 2, None, "allgather_reducescatter") == (0, 1)
+
+
+@pytest.mark.parametrize("backend", ["nixl_ep", "mooncake_ep"])
+def test_dense_backend_keeps_ordinary_eep_resize(backend):
+    slots = (0, 1, 2, 3)
+    assert target_dp_slots(slots, 2, None, backend) == (0, 1)
+    assert target_dp_slots(slots, 2, [3, 2], backend) == (0, 1)
+    assert target_dp_slots((0, 1), 4, None, backend) == slots
+    with pytest.raises(ValueError, match="only supports removing trailing DP ranks"):
+        target_dp_slots(slots, 2, [1, 3], backend)
+
+
+def test_refill_lowest_slots_and_hand_off_to_lowest_survivor():
+    slots = target_dp_slots((0, 1, 2, 3), 2, [0, 1], "allgather_reducescatter")
+    assert slots == (2, 3)
+    slots = target_dp_slots(slots, 4, None, "allgather_reducescatter")
+    assert slots == (2, 3, 0, 1)
+    assert target_dp_slots(slots, 3, [2], "allgather_reducescatter") == (0, 3, 1)
+
+
+@pytest.mark.parametrize("requested", [None, 1])
+def test_concurrent_external_joins_reserve_distinct_slots(requested):
+    from vllm.distributed.elastic_ep.external_elastic_ep import (
+        ExternalElasticEPScaleUpHandshakeServer,
+        reserve_join_slot,
+    )
+    from vllm.utils.network_utils import get_open_port
+    from vllm.v1.engine import ReconfigureDistributedRequest
+    from vllm.v1.engine.utils import EngineZmqAddresses
+
+    port = get_open_port()
+    slots = (2, 3, 0, 1)
+    server = ExternalElasticEPScaleUpHandshakeServer(
+        handshake_address=f"tcp://127.0.0.1:{port}",
+        expected_new_ranks=[0, 1],
+        addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+        bootstrap=ReconfigureDistributedRequest(
+            4, -1, -1, "127.0.0.1", port, [], port, new_dp_slots=slots
+        ),
+        num_redundant_experts=0,
+        elastic_ep_max_dp_size=4,
+    )
+
+    def join(identity: bytes):
+        return reserve_join_slot(
+            "127.0.0.1",
+            port,
+            4,
+            3,
+            identity,
+            requested if identity != b"worker-two" else None,
+        )
+
+    server.start()
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(join, (b"worker-one", b"worker-two"))
+        assert {first, second} == {(2, slots), (3, slots)}
+        assert join(b"worker-one") == first
+        if requested is not None:
+            assert join(b"replacement-host") == first == (slots.index(requested), slots)
+        with pytest.raises(
+            ValueError, match="All external EEP join slots are reserved"
+        ):
+            reserve_join_slot("127.0.0.1", port, 4, 3, b"worker-three")
+    finally:
+        server.stop()
+
+
+def test_selected_shrink_preserves_ep_lane_order():
+    from vllm.v1.engine import ReconfigureDistributedRequest
+
+    request = ReconfigureDistributedRequest(
+        new_data_parallel_size=2,
+        new_data_parallel_rank=-1,
+        new_data_parallel_rank_local=-1,
+        new_data_parallel_master_ip="localhost",
+        new_data_parallel_master_port=0,
+        new_data_parallel_master_port_list=[],
+        coord_store_port=0,
+        old_dp_slots=(0, 1, 2, 3),
+        new_dp_slots=(1, 3),
+    )
+    assert [request.target_rank(r, 2) for r in range(8)] == [-1, -1, 0, 1, -1, -1, 2, 3]
 
 
 class ExternalLBServerManager:
@@ -163,22 +285,29 @@ class ExternalLBServerManager:
         rank: int,
         dp_size: int | None = None,
         elastic_ep_scale_up_launch: bool = False,
+        slot: int | None = None,
+        auto_rank: bool = False,
+        master_ip: str | None = None,
     ) -> tuple[RemoteOpenAIServer, list[str]]:
         """Start one externally managed DP rank."""
         dp_size = self.dp_size if dp_size is None else dp_size
+        slot = rank if slot is None else slot
         server_args = self.base_server_args.copy()
         server_args.extend(
             [
                 "--data-parallel-size",
                 str(dp_size),
-                "--data-parallel-rank",
-                str(rank),
+                *(
+                    ["--data-parallel-external-lb"]
+                    if auto_rank
+                    else ["--data-parallel-rank", str(rank)]
+                ),
                 "--data-parallel-size-local",
                 "1",
                 "--tensor-parallel-size",
                 str(self.tp_size),
                 "--port",
-                str(8000 + rank),
+                str(8000 + slot),
                 "--api-server-count",
                 str(self.api_server_count),
             ]
@@ -190,8 +319,10 @@ class ExternalLBServerManager:
         if not current_platform.is_xpu():
             env_dict[current_platform.device_control_env_var] = ",".join(
                 str(current_platform.device_id_to_physical_device_id(i))
-                for i in range(rank * self.tp_size, (rank + 1) * self.tp_size)
+                for i in range(slot * self.tp_size, (slot + 1) * self.tp_size)
             )
+        if master_ip is not None:
+            server_args.extend(["--data-parallel-address", master_ip])
         if elastic_ep_scale_up_launch:
             env_dict["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
 
@@ -318,17 +449,22 @@ def _assert_expert_parallel_config(
 
 
 def _send_scale_command(
-    server: RemoteOpenAIServer, new_dp_size: int
+    server: RemoteOpenAIServer, new_dp_size: int, removed: list[int] | None = None
 ) -> requests.Response:
+    payload: dict[str, int | list[int]] = {"new_data_parallel_size": new_dp_size}
+    if removed is not None:
+        payload["removed_dp_ranks"] = removed
     return requests.post(
         server.url_for("scale_elastic_ep"),
-        json={"new_data_parallel_size": new_dp_size},
+        json=payload,
         timeout=600,
     )
 
 
 def _wait_for_scale_requests_to_start(
     scale_requests: list[Future[requests.Response]],
+    leader: RemoteOpenAIServer,
+    target_size: int = 3,
     timeout: float = 30,
 ) -> None:
     deadline = time.monotonic() + timeout
@@ -341,7 +477,12 @@ def _wait_for_scale_requests_to_start(
                     f"{response.status_code} {response.text}"
                 )
 
-        if all(request.running() for request in scale_requests):
+        status = requests.post(leader.url_for("is_scaling_elastic_ep"), timeout=5)
+        status.raise_for_status()
+        if (
+            status.json()["phase"] == "preparing"
+            and status.json()["requested_data_parallel_size"] == target_size
+        ):
             return
         time.sleep(0.1)
 
@@ -350,16 +491,20 @@ def _wait_for_scale_requests_to_start(
 
 @pytest.mark.distributed(num_gpus=3)
 @pytest.mark.skipif(
-    TP_SIZE != 1 or current_platform.device_count() < 3,
-    reason="External Elastic EP scale-up requires three GPUs with TP_SIZE=1",
+    torch.accelerator.device_count() < 3 * TP_SIZE,
+    reason="External Elastic EP scale-up requires GPUs for three DP ranks",
 )
 @pytest.mark.skipif(
     os.getenv("VLLM_USE_RUST_FRONTEND") == "1",
     reason="Elastic EP scaling is not supported by the Rust frontend",
 )
-def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
-    server_args = [
-        *default_server_args,
+@pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
+def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
+    initial_size = 2 if departing is None else 3
+    server_args = default_server_args.copy()
+    server_args += [
+        "--kv-cache-memory-bytes",
+        "1G",
         "--enable-expert-parallel",
         "--all2all-backend",
         "allgather_reducescatter",
@@ -369,46 +514,92 @@ def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
         "--elastic-ep-max-dp-size",
         "3",
         "--enable-eplb",
-        "--eplb-config",
-        '{"communicator":"pynccl","num_redundant_experts":0,"use_async":false}',
     ]
+
+    def launch_args(size):
+        config = {
+            "communicator": "pynccl",
+            "num_redundant_experts": 32 if size == 3 else 0,
+            "use_async": False,
+        }
+        return [*server_args, "--eplb-config", json.dumps(config)]
+
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,
-        dp_size=2,
+        dp_size=initial_size,
         api_server_count=1,
-        base_server_args=server_args,
+        base_server_args=launch_args(initial_size),
     )
 
-    with server_manager:
-        existing_servers = [server for server, _ in server_manager.servers]
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            scale_requests = [
-                executor.submit(_send_scale_command, server, 3)
-                for server in existing_servers
-            ]
-            _wait_for_scale_requests_to_start(scale_requests)
-            server_manager.start_rank(
-                rank=2,
-                dp_size=3,
-                elastic_ep_scale_up_launch=True,
+    def verify(servers, slots):
+        for rank, server in zip(slots, servers, strict=True):
+            config = _get_parallel_config(server)
+            assert config["data_parallel_size"] == len(servers)
+            assert config["data_parallel_rank"] == rank
+            assert config["eplb_config"]["num_redundant_experts"] == (
+                32 if len(servers) == 3 else 0
             )
-
-            for request in scale_requests:
-                response = request.result(timeout=600)
-                assert response.status_code == 200, response.text
-
-        for server, _ in server_manager.servers:
-            parallel_config = _get_parallel_config(server)
-            assert parallel_config["data_parallel_size"] == 3
-            assert parallel_config["eplb_config"]["num_redundant_experts"] == 32
             with server.get_client() as client:
                 completion = client.completions.create(
                     model=ELASTIC_EP_MODEL_NAME,
-                    prompt="Hello, my name is",
+                    prompt="The capital of France is",
                     max_tokens=5,
                     temperature=0.0,
                 )
+            assert "paris" in completion.choices[0].text.lower()
             assert completion.choices[0].finish_reason in ("length", "stop")
+
+    with server_manager, ThreadPoolExecutor(max_workers=initial_size) as executor:
+        servers = sorted(
+            (s for s, _ in server_manager.servers),
+            key=lambda s: _get_parallel_config(s)["data_parallel_rank"],
+        )
+        if departing == 1:
+            # Delay the disagreeing rank until the leader has published its epoch.
+            conflicting = [
+                executor.submit(_send_scale_command, servers[r], 2, [1]) for r in (0, 2)
+            ]
+            _wait_for_scale_requests_to_start(conflicting, servers[0], target_size=2)
+            assert _send_scale_command(servers[1], 2, [2]).status_code == 400
+            for request in conflicting:
+                assert request.result(timeout=30).status_code >= 400
+        if departing is not None:
+            verify(servers, range(initial_size))
+            shrink = [
+                executor.submit(_send_scale_command, s, 2, [departing]) for s in servers
+            ]
+            for request in shrink:
+                response = request.result(timeout=600)
+                assert response.status_code == 200, response.text
+            retired = servers.pop(departing)
+            retired._terminate_process_tree()
+            assert retired.proc.poll() is not None
+            retired._unregister_active_server()
+            server_manager.servers[:] = [
+                (s, a) for s, a in server_manager.servers if s is not retired
+            ]
+            verify(servers, [r for r in range(initial_size) if r != departing])
+
+        master_ip = _get_parallel_config(servers[0])["data_parallel_master_ip"]
+        grow = [executor.submit(_send_scale_command, s, 3) for s in servers]
+        _wait_for_scale_requests_to_start(grow, servers[0])
+        server_manager.base_server_args = launch_args(3)
+        joining, _ = server_manager.start_rank(
+            rank=2,
+            dp_size=3,
+            slot=departing,
+            auto_rank=departing is not None,
+            master_ip=master_ip,
+            elastic_ep_scale_up_launch=True,
+        )
+        for request in grow:
+            response = request.result(timeout=600)
+            assert response.status_code == 200, response.text
+        verify(
+            [*servers, joining],
+            [r for r in range(initial_size) if r != departing]
+            + [2 if departing is None else departing],
+        )
 
 
 def test_external_lb_server_info(server_manager):

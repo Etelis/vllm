@@ -1564,6 +1564,7 @@ def _init_stateless_group(
     coord_store: Store,
     use_device_communicator: bool = True,
     use_all2all: bool = False,
+    global_rank: int | None = None,
 ) -> "StatelessGroupCoordinator":
     """Create a StatelessGroupCoordinator with the given parameters."""
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
@@ -1577,7 +1578,7 @@ def _init_stateless_group(
         group_name=group_name,
         host=host,
         coord_store=coord_store,
-        global_rank=world.rank,
+        global_rank=world.rank if global_rank is None else global_rank,
         global_world_size=world.world_size,
         use_all2all=use_all2all,
     )
@@ -1859,7 +1860,7 @@ def _init_elastic_ep_world(
     global _WORLD, _NODE_COUNT
     assert _WORLD is None, "world group already initialized"
     parallel_config = config.parallel_config
-    global_rank = parallel_config.data_parallel_rank * world_size + rank
+    global_rank = parallel_config.data_parallel_group_rank * world_size + rank
     global_world_size = parallel_config.world_size_across_dp
     all_ranks = list(range(global_world_size))
     group_ranks = [all_ranks[i : i + 1] for i in range(global_world_size)]

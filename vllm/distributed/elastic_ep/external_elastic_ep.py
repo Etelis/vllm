@@ -3,7 +3,9 @@
 
 import asyncio
 import contextlib
+import copy
 import enum
+import itertools
 import uuid
 from dataclasses import dataclass
 from threading import Event, Thread
@@ -24,10 +26,79 @@ from vllm.v1.engine.utils import EngineHandshakeMetadata, EngineZmqAddresses
 from vllm.v1.utils import get_engine_client_zmq_addr
 
 if TYPE_CHECKING:
+    from vllm.v1.engine.coordinator import DPCoordinator
     from vllm.v1.engine.core_client import DPAsyncMPClient
 
 logger = init_logger(__name__)
 POLL_BACKOFF_STEPS_S = (0.1, 0.2, 0.4, 0.8)
+
+
+def target_dp_slots(
+    current: tuple[int, ...],
+    new_size: int,
+    removed: list[int] | None,
+    backend: str,
+) -> tuple[int, ...]:
+    """Stable slot at each dense group position in the next generation."""
+    if removed is not None:
+        if (
+            not 0 < new_size < len(current)
+            or len(removed) != len(current) - new_size
+            or any(type(slot) is not int or slot not in current for slot in removed)
+            or len(set(removed)) != len(removed)
+        ):
+            raise ValueError(
+                "removed_dp_ranks must identify exactly the departing DP ranks"
+            )
+        if new_size == 1:
+            raise ValueError(
+                "Selected rank removal requires at least two surviving DP ranks"
+            )
+        if backend != "allgather_reducescatter" and set(removed) != set(
+            current[new_size:]
+        ):
+            raise ValueError(f"{backend} only supports removing trailing DP ranks")
+    if new_size >= len(current):
+        free = (slot for slot in range(new_size) if slot not in current)
+        return (*current, *itertools.islice(free, new_size - len(current)))
+    retiring = set(sorted(current)[new_size:] if removed is None else removed)
+    survivors = [slot for slot in current if slot not in retiring]
+    if current[0] in retiring:
+        successor = min(survivors)
+        survivors.remove(successor)
+        survivors.insert(0, successor)
+    return tuple(survivors)
+
+
+def reserve_join_slot(
+    host: str,
+    port: int,
+    size: int,
+    timeout: int,
+    identity: bytes,
+    requested_rank: int | None = None,
+) -> tuple[int, tuple[int, ...]]:
+    if requested_rank is not None:
+        # An explicitly ranked replacement can retry from another host.
+        identity = f"rank/{requested_rank}".encode()
+    address = get_engine_client_zmq_addr(False, host, port)
+    with (
+        zmq.Context() as ctx,
+        make_zmq_socket(
+            ctx, address, zmq.DEALER, bind=False, linger=0, identity=identity
+        ) as sock,
+    ):
+        sock.send(
+            msgspec.msgpack.encode(
+                {"status": "JOIN", "size": size, "rank": requested_rank}
+            )
+        )
+        if not sock.poll(timeout * 1000):
+            raise TimeoutError("Timed out waiting for an external Elastic EP join slot")
+        response = msgspec.msgpack.decode(sock.recv())
+        if "error" in response:
+            raise ValueError(response["error"])
+        return response["group_rank"], tuple(response["slots"])
 
 
 class ExternalElasticEPScalePhase(enum.StrEnum):
@@ -117,6 +188,7 @@ class ExternalElasticEPScaleUpHandshakeServer:
 
     def _run(self) -> None:
         pending_ready_ranks = self.expected_new_ranks.copy()
+        reservations: dict[bytes, int] = {}
         try:
             with (
                 zmq.Context() as ctx,
@@ -142,6 +214,36 @@ class ExternalElasticEPScaleUpHandshakeServer:
                         continue
 
                     engine_identity, payload = handshake_socket.recv_multipart()
+                    message = msgspec.msgpack.decode(payload)
+                    status = message["status"]
+                    if status == "JOIN":
+                        slots = self.bootstrap.new_dp_slots
+                        free = sorted(
+                            self.expected_new_ranks - set(reservations.values())
+                        )
+                        reply: dict[str, str | int | tuple[int, ...]]
+                        requested = message.get("rank")
+                        if message["size"] != len(slots):
+                            reply = {
+                                "error": "Join target size differs from active resize"
+                            }
+                        elif engine_identity in reservations:
+                            slot = reservations[engine_identity]
+                            reply = {"group_rank": slots.index(slot), "slots": slots}
+                        elif requested is not None and requested not in free:
+                            reply = {"error": "Requested EEP join slot is unavailable"}
+                        elif free:
+                            slot = free[0] if requested is None else requested
+                            reservations[engine_identity] = slot
+                            reply = {"group_rank": slots.index(slot), "slots": slots}
+                        else:
+                            reply = {
+                                "error": "All external EEP join slots are reserved"
+                            }
+                        handshake_socket.send_multipart(
+                            (engine_identity, msgspec.msgpack.encode(reply))
+                        )
+                        continue
                     engine_rank = int.from_bytes(engine_identity, "little")
                     if engine_rank not in self.expected_new_ranks:
                         raise RuntimeError(
@@ -149,8 +251,6 @@ class ExternalElasticEPScaleUpHandshakeServer:
                             f"dp rank {engine_rank}"
                         )
 
-                    message = msgspec.msgpack.decode(payload)
-                    status = message["status"]
                     if status == "HELLO":
                         b = self.bootstrap
                         parallel_config: dict[str, int | str | list[int]] = {
@@ -198,7 +298,6 @@ class _PreparedExternalElasticEPScale:
     dp_rank: int
     cur_data_parallel_size: int
     num_redundant_experts: int
-    scale_up: bool
     handshake_server: ExternalElasticEPScaleUpHandshakeServer | None
 
 
@@ -212,6 +311,7 @@ class ExternalElasticEPScaleCoordinator:
         # server while other ranks are still polling it.
         self.control_store_ref: Any | None = None
         self.reconfig_store_ref: Any | None = None
+        self.successor_coordinator: DPCoordinator | None = None
         self.active_epoch: str | None = None
         self.prepared_scale: _PreparedExternalElasticEPScale | None = None
 
@@ -225,23 +325,6 @@ class ExternalElasticEPScaleCoordinator:
         backoff_step = max(0, min(backoff_step, max_step))
         await asyncio.sleep(POLL_BACKOFF_STEPS_S[backoff_step])
         return min(backoff_step + 1, max_step)
-
-    def _update_parallel_config(
-        self,
-        bootstrap: ReconfigureDistributedRequest,
-        num_redundant_experts: int,
-    ) -> None:
-        parallel_config = self.client.vllm_config.parallel_config
-        parallel_config.data_parallel_size = bootstrap.new_data_parallel_size
-        parallel_config.data_parallel_master_ip = bootstrap.new_data_parallel_master_ip
-        parallel_config.data_parallel_master_port = (
-            bootstrap.new_data_parallel_master_port
-        )
-        parallel_config._data_parallel_master_port_list = (
-            bootstrap.new_data_parallel_master_port_list.copy()
-        )
-        parallel_config._coord_store_port = bootstrap.coord_store_port
-        parallel_config.eplb_config.num_redundant_experts = num_redundant_experts
 
     def _calculate_num_redundant_experts(
         self,
@@ -296,11 +379,11 @@ class ExternalElasticEPScaleCoordinator:
             frontend_stats_publish_address=self.client.stats_update_address,
         )
 
-    def _setup_reconfig_bootstrap(self) -> tuple[str, int]:
+    def _setup_reconfig_bootstrap(self, ip: str | None = None) -> tuple[str, int]:
         from vllm.distributed.utils import create_tcp_store
 
         self.control_store_ref = getattr(self.client, "_coord_store", None)
-        ip = self.client.vllm_config.parallel_config.data_parallel_master_ip
+        ip = ip or self.client.vllm_config.parallel_config.data_parallel_master_ip
         # Keep the serving configuration on the old store until commit succeeds.
         self.reconfig_store_ref = create_tcp_store(
             ip, 0, is_master=True, world_size=-1, wait_for_workers=False
@@ -412,6 +495,7 @@ class ExternalElasticEPScaleCoordinator:
         store: Any,
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
+        new_dp_slots: tuple[int, ...],
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
@@ -426,7 +510,18 @@ class ExternalElasticEPScaleCoordinator:
                     "Another external Elastic EP scaling operation is already active."
                 )
 
-        ip, coord_store_port = self._setup_reconfig_bootstrap()
+        current_slots = self.client.vllm_config.parallel_config._eep_slots or tuple(
+            range(cur_data_parallel_size)
+        )
+        move_leader = current_slots[0] not in new_dp_slots
+        if move_leader:
+            config = self.client.vllm_config.parallel_config
+            ip, coord_store_port = (
+                config.data_parallel_master_ip,
+                config._coord_store_port,
+            )
+        else:
+            ip, coord_store_port = self._setup_reconfig_bootstrap()
         epoch = uuid.uuid4().hex
         master_ports = get_open_ports_list(5)
         bootstrap = ReconfigureDistributedRequest(
@@ -437,12 +532,14 @@ class ExternalElasticEPScaleCoordinator:
             new_data_parallel_master_port=master_ports.pop(),
             new_data_parallel_master_port_list=master_ports,
             coord_store_port=coord_store_port,
+            old_dp_slots=current_slots,
+            new_dp_slots=new_dp_slots,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
         bootstrap_payload = msgspec.msgpack.encode(bootstrap)
         stores = [store]
-        if self.reconfig_store_ref is not None:
+        if not move_leader and self.reconfig_store_ref is not None:
             stores.append(self.reconfig_store_ref)
         for target_store in stores:
             target_store.set(bootstrap_key, bootstrap_payload)
@@ -450,6 +547,63 @@ class ExternalElasticEPScaleCoordinator:
             # Publish the epoch only after its metadata is ready for readers.
             target_store.set(current_epoch_key, epoch.encode())
         return epoch, bootstrap
+
+    async def _prepare_coordinator_handoff(
+        self, store: Any, epoch: str, bootstrap: ReconfigureDistributedRequest
+    ) -> ReconfigureDistributedRequest:
+        from vllm.utils.network_utils import get_ip, get_open_ports_list
+        from vllm.v1.engine.coordinator import DPCoordinator
+
+        key = self.key(epoch, "successor")
+        config = copy.copy(self.client.vllm_config.parallel_config)
+        if bootstrap.target_rank(config.data_parallel_group_rank) == 0:
+            ip, port = self._setup_reconfig_bootstrap(get_ip())
+            bootstrap.update_parallel_config(config)
+            config.data_parallel_master_ip = ip
+            coordinator = DPCoordinator(
+                config, logging_config=self.client.vllm_config.logging_config
+            )
+            self.successor_coordinator = coordinator
+            await asyncio.to_thread(coordinator.wait_for_startup)
+            ports = get_open_ports_list(5)
+            bootstrap = msgspec.structs.replace(
+                bootstrap,
+                new_data_parallel_master_ip=ip,
+                new_data_parallel_master_port=ports.pop(),
+                new_data_parallel_master_port_list=ports,
+                coord_store_port=port,
+                coordinator_addresses=(
+                    *coordinator.get_engine_socket_addresses(),
+                    coordinator.get_stats_publish_address(),
+                ),
+            )
+            payload = msgspec.msgpack.encode(bootstrap)
+            assert self.reconfig_store_ref is not None
+            self.reconfig_store_ref.set(self.key(epoch, "bootstrap"), payload)
+            store.set(key, payload)
+            return bootstrap
+        await self._wait_for_keys(store, [key], epoch, "the successor DP coordinator")
+        payload = store.get(key)
+        return msgspec.msgpack.decode(payload, type=ReconfigureDistributedRequest)
+
+    def _discard_successor(self) -> None:
+        if self.successor_coordinator is not None:
+            self.successor_coordinator.shutdown()
+            self.successor_coordinator = None
+
+    async def _reconnect_coordinator(self, addresses: tuple[str, str, str]) -> None:
+        client = self.client
+        coord_in, coord_out, stats = addresses
+        await client.call_utility_async("reconnect_eep_coordinator", *addresses)
+        # The stats task owns the in-process PAIR used by subsequent resizes.
+        # Reconnect its XSUB on the same event loop and preserve the PAIR.
+        if (socket := client.resources.stats_update_socket) is not None:
+            socket.disconnect(socket.getsockopt_string(zmq.LAST_ENDPOINT))
+            socket.connect(stats)
+        client.coordinator_input_address = coord_in
+        client.coordinator_output_address = coord_out
+        client.stats_update_address = stats
+        client._ensure_stats_update_task()
 
     def _start_scale_up_handshake_server(
         self,
@@ -464,12 +618,7 @@ class ExternalElasticEPScaleCoordinator:
                 bootstrap.new_data_parallel_master_ip,
                 self.client.vllm_config.parallel_config.data_parallel_rpc_port,
             ),
-            expected_new_ranks=list(
-                range(
-                    cur_data_parallel_size,
-                    bootstrap.new_data_parallel_size,
-                )
-            ),
+            expected_new_ranks=list(bootstrap.new_dp_slots[cur_data_parallel_size:]),
             addresses=self._get_existing_engine_zmq_address(),
             bootstrap=bootstrap,
             num_redundant_experts=num_redundant_experts,
@@ -478,118 +627,42 @@ class ExternalElasticEPScaleCoordinator:
         handshake_server.start()
         return handshake_server
 
-    async def _wait_for_ready_ranks(
+    async def _wait_for_keys(
         self,
-        control_store: Any,
-        reconfig_store: Any,
+        store: Any,
+        keys: list[str],
         epoch: str,
-        new_data_parallel_size: int,
+        waiting_for: str,
+        *,
+        control_store: Any | None = None,
+        timeout_s: float = 600,
         handshake_server: ExternalElasticEPScaleUpHandshakeServer | None = None,
-        timeout_s: float = 300,
     ) -> None:
-        """Wait until every rank in the new DP group is ready to commit."""
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        ready_keys = [f"eep_ready/{rank}" for rank in range(new_data_parallel_size)]
-
-        backoff_step = 0
-        while True:
+        def ready() -> bool:
             if handshake_server is not None:
                 handshake_server.raise_if_failed()
-
-            error = self._get_error(control_store, epoch)
-            if error is not None:
-                raise RuntimeError(
-                    "External Elastic EP scaling failed while waiting for "
-                    f"ranks to prepare: {error}"
-                )
-
-            if reconfig_store.check(ready_keys):
-                return
-
-            now = loop.time()
-            if now - start > timeout_s:
-                raise TimeoutError(
-                    "Timed out waiting for external Elastic EP ranks to prepare."
-                )
-            backoff_step = await self._sleep_with_backoff(backoff_step)
-
-    async def _wait_for_local_reconfig_finished(
-        self,
-        control_store: Any,
-        reconfig_store: Any,
-        epoch: str,
-        bootstrap: ReconfigureDistributedRequest,
-        dp_rank: int,
-        scale_up: bool,
-        timeout_s: float = 600,
-    ) -> None:
-        """Wait until this rank's EngineCore finishes the scale transition."""
-        if not scale_up and dp_rank >= bootstrap.new_data_parallel_size:
-            wait_key = self.key(epoch, "shutdown_complete", dp_rank)
-            timeout_msg = (
-                "Timed out waiting for local external Elastic EP scale-down "
-                "shutdown to finish."
+            error = self._get_error(
+                store if control_store is None else control_store, epoch
             )
-        else:
-            wait_key = self.key(epoch, "old_rank_finished", dp_rank)
-            timeout_msg = (
-                "Timed out waiting for local external Elastic EP "
-                "reconfiguration to finish."
-            )
-
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        backoff_step = 0
-        while True:
-            error = self._get_error(control_store, epoch)
-            if error is not None:
-                raise RuntimeError(
-                    error or "External Elastic EP scaling failed on another rank."
-                )
-
-            if reconfig_store.check([wait_key]):
-                return
-
-            now = loop.time()
-            if now - start > timeout_s:
-                raise TimeoutError(timeout_msg)
-            backoff_step = await self._sleep_with_backoff(backoff_step)
-
-    async def _wait_for_all_old_ranks(
-        self,
-        prepared: _PreparedExternalElasticEPScale,
-        timeout_s: float = 600,
-    ) -> None:
-        bootstrap = prepared.bootstrap
-        keys = [
-            self.key(
-                prepared.epoch,
-                (
-                    "shutdown_complete"
-                    if not prepared.scale_up
-                    and rank >= bootstrap.new_data_parallel_size
-                    else "old_rank_finished"
-                ),
-                rank,
-            )
-            for rank in range(prepared.cur_data_parallel_size)
-        ]
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        backoff_step = 0
-        while True:
-            error = self._get_error(prepared.control_store, prepared.epoch)
             if error is not None:
                 raise RuntimeError(error)
-            if prepared.reconfig_store.check(keys):
-                return
-            if loop.time() - start > timeout_s:
-                raise TimeoutError(
-                    "Timed out waiting for all old ranks to finish external "
-                    "Elastic EP scaling."
-                )
-            backoff_step = await self._sleep_with_backoff(backoff_step)
+            return store.check(keys)
+
+        backoff = 0
+        try:
+            async with asyncio.timeout(timeout_s):
+                while not await asyncio.to_thread(ready):
+                    backoff = await self._sleep_with_backoff(backoff)
+        except TimeoutError as e:
+            raise TimeoutError(f"Timed out waiting for {waiting_for}") from e
+
+    def _finished_key(
+        self, prepared: _PreparedExternalElasticEPScale, rank: int
+    ) -> str:
+        target = prepared.bootstrap.target_rank(rank)
+        if target < 0:
+            return self.key(prepared.epoch, "shutdown_complete", rank)
+        return self.key(prepared.epoch, "old_rank_finished", target)
 
     @staticmethod
     def _stop_handshake_server(
@@ -611,7 +684,7 @@ class ExternalElasticEPScaleCoordinator:
     ) -> None:
         error_key = self.key(prepared.epoch, "error")
         error_payload = (str(error) or type(error).__name__).encode()
-        for store in (prepared.control_store, prepared.reconfig_store):
+        for store in (prepared.reconfig_store, prepared.control_store):
             with contextlib.suppress(Exception):
                 store.set(error_key, error_payload)
                 self._set_phase(
@@ -623,6 +696,7 @@ class ExternalElasticEPScaleCoordinator:
         if prepared is not None:
             self._publish_error(prepared, RuntimeError(error))
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
+            self._discard_successor()
             self.prepared_scale = None
 
     async def _wait_for_commit_ready(
@@ -639,23 +713,20 @@ class ExternalElasticEPScaleCoordinator:
             for rank in range(prepared.cur_data_parallel_size)
         ]
 
-        def is_ready() -> bool:
-            error = self._get_error(prepared.control_store, prepared.epoch)
-            if error is not None:
-                raise RuntimeError(error)
-            return store.check(keys)
-
-        start = asyncio.get_running_loop().time()
-        backoff_step = 0
-        while True:
-            if await asyncio.to_thread(is_ready):
-                return
-            if asyncio.get_running_loop().time() - start > timeout_s:
-                raise TimeoutError("Timed out waiting for external Elastic EP drains.")
-            backoff_step = await self._sleep_with_backoff(backoff_step)
+        await self._wait_for_keys(
+            store,
+            keys,
+            prepared.epoch,
+            "external Elastic EP drains",
+            control_store=prepared.control_store,
+            timeout_s=timeout_s,
+        )
 
     async def prepare(
-        self, cur_data_parallel_size: int, new_data_parallel_size: int
+        self,
+        cur_data_parallel_size: int,
+        new_data_parallel_size: int,
+        new_dp_slots: tuple[int, ...],
     ) -> None:
         from vllm.distributed.utils import get_cached_tcp_store_client
 
@@ -663,19 +734,14 @@ class ExternalElasticEPScaleCoordinator:
             if (
                 self.prepared_scale.bootstrap.new_data_parallel_size
                 == new_data_parallel_size
+                and self.prepared_scale.bootstrap.new_dp_slots == new_dp_slots
             ):
                 return
             raise RuntimeError("External Elastic EP scaling is already prepared.")
 
         parallel_config = self.client.vllm_config.parallel_config
-        dp_rank = parallel_config.data_parallel_rank
+        dp_rank = parallel_config.data_parallel_group_rank
         scale_up = new_data_parallel_size > cur_data_parallel_size
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
         # Validate expert capacity on every rank: rank 0 publishes no epoch
         # when validation fails, so peers must reject before polling for one.
         num_redundant_experts = self._calculate_num_redundant_experts(
@@ -701,6 +767,7 @@ class ExternalElasticEPScaleCoordinator:
                     control_store,
                     cur_data_parallel_size,
                     new_data_parallel_size,
+                    new_dp_slots,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),
@@ -724,6 +791,31 @@ class ExternalElasticEPScaleCoordinator:
 
             assert epoch is not None
             assert bootstrap is not None
+            if bootstrap.old_dp_slots != (
+                parallel_config._eep_slots or tuple(range(cur_data_parallel_size))
+            ):
+                raise ValueError("Frontends disagree on active DP ranks")
+            if bootstrap.new_dp_slots != new_dp_slots:
+                raise ValueError(
+                    "Ranks supplied different removed_dp_ranks for this resize"
+                )
+            if not scale_up:
+                # A disagreement must fail before any engine joins a standby group.
+                control_store.set(self.key(epoch, "membership", dp_rank), b"1")
+                await self._wait_for_keys(
+                    control_store,
+                    [
+                        self.key(epoch, "membership", r)
+                        for r in range(cur_data_parallel_size)
+                    ],
+                    epoch,
+                    "all frontends to agree on the departing ranks",
+                    timeout_s=300,
+                )
+            if bootstrap.old_dp_slots[0] not in new_dp_slots:
+                bootstrap = await self._prepare_coordinator_handoff(
+                    control_store, epoch, bootstrap
+                )
             self.active_epoch = epoch
             self.active_reconfig_store = (
                 bootstrap.new_data_parallel_master_ip,
@@ -735,17 +827,20 @@ class ExternalElasticEPScaleCoordinator:
                 reconfig_store, epoch, ExternalElasticEPScalePhase.PREPARING
             )
 
-            if scale_up or dp_rank < bootstrap.new_data_parallel_size:
+            target_rank = bootstrap.target_rank(dp_rank)
+            if target_rank >= 0:
                 await self.client.call_utility_async(
                     "reinitialize_distributed", bootstrap
                 )
 
-            await self._wait_for_ready_ranks(
-                control_store,
+            await self._wait_for_keys(
                 reconfig_store,
+                [f"eep_ready/{r}" for r in range(new_data_parallel_size)],
                 epoch,
-                bootstrap.new_data_parallel_size,
-                handshake_server,
+                "external Elastic EP ranks to prepare",
+                control_store=control_store,
+                timeout_s=300,
+                handshake_server=handshake_server,
             )
             self.prepared_scale = _PreparedExternalElasticEPScale(
                 control_store=control_store,
@@ -755,7 +850,6 @@ class ExternalElasticEPScaleCoordinator:
                 dp_rank=dp_rank,
                 cur_data_parallel_size=cur_data_parallel_size,
                 num_redundant_experts=num_redundant_experts,
-                scale_up=scale_up,
                 handshake_server=handshake_server,
             )
         except BaseException as e:
@@ -782,6 +876,7 @@ class ExternalElasticEPScaleCoordinator:
                             ExternalElasticEPScalePhase.FAILED,
                         )
             self.active_reconfig_store = None
+            self._discard_successor()
             self._stop_handshake_server(handshake_server, suppress_errors=True)
             raise
 
@@ -791,9 +886,8 @@ class ExternalElasticEPScaleCoordinator:
             raise RuntimeError("External Elastic EP scaling has not been prepared.")
 
         bootstrap = prepared.bootstrap
-        remaining = prepared.scale_up or (
-            prepared.dp_rank < bootstrap.new_data_parallel_size
-        )
+        target_rank = bootstrap.target_rank(prepared.dp_rank)
+        remaining = target_rank >= 0
         try:
             await self._wait_for_commit_ready(prepared)
             for store in (prepared.control_store, prepared.reconfig_store):
@@ -815,28 +909,33 @@ class ExternalElasticEPScaleCoordinator:
                     "reinitialize_distributed", reconfig_request
                 )
 
-            await self._wait_for_local_reconfig_finished(
-                prepared.control_store,
-                prepared.reconfig_store,
-                prepared.epoch,
-                bootstrap,
-                prepared.dp_rank,
-                prepared.scale_up,
+            wait_ranks = (
+                range(prepared.cur_data_parallel_size)
+                if target_rank == 0
+                else (prepared.dp_rank,)
             )
-            if prepared.dp_rank == 0:
-                await self._wait_for_all_old_ranks(prepared)
-                completed_key = self.key(prepared.epoch, "completed")
-                prepared.control_store.set(completed_key, b"1")
-                prepared.reconfig_store.set(completed_key, b"1")
-                for store in (prepared.control_store, prepared.reconfig_store):
-                    self._set_phase(
-                        store, prepared.epoch, ExternalElasticEPScalePhase.COMPLETED
-                    )
-
+            await self._wait_for_keys(
+                prepared.reconfig_store,
+                [self._finished_key(prepared, rank) for rank in wait_ranks],
+                prepared.epoch,
+                "engine reconfiguration",
+                control_store=prepared.control_store,
+            )
+            handoff = bootstrap.coordinator_addresses
             if remaining:
-                self._update_parallel_config(bootstrap, prepared.num_redundant_experts)
-                if prepared.dp_rank == 0:
+                if handoff is not None:
+                    await self._reconnect_coordinator(handoff)
+                config = self.client.vllm_config.parallel_config
+                bootstrap.update_parallel_config(config)
+                config.eplb_config.num_redundant_experts = (
+                    prepared.num_redundant_experts
+                )
+                if target_rank == 0:
                     self.client._coord_store = self.reconfig_store_ref
+                    if self.successor_coordinator is not None:
+                        self.client.resources.coordinator = self.successor_coordinator
+                        self.successor_coordinator = None
+                if target_rank == 0 and handoff is None:
                     self.client._ensure_stats_update_task()
                     await self.client.scale_send_socket.send(
                         msgspec.msgpack.encode(
@@ -844,6 +943,21 @@ class ExternalElasticEPScaleCoordinator:
                         )
                     )
                 await self.client.resume_scheduler_async()
+            completed_key = self.key(prepared.epoch, "completed")
+            if target_rank == 0:
+                for store in (prepared.control_store, prepared.reconfig_store):
+                    self._set_phase(
+                        store, prepared.epoch, ExternalElasticEPScalePhase.COMPLETED
+                    )
+                    store.set(completed_key, b"1")
+            elif handoff is not None:
+                await self._wait_for_keys(
+                    prepared.reconfig_store,
+                    [completed_key],
+                    prepared.epoch,
+                    "the successor to commit",
+                )
+
             self._stop_handshake_server(
                 prepared.handshake_server, suppress_errors=False
             )
@@ -852,6 +966,7 @@ class ExternalElasticEPScaleCoordinator:
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             raise
         finally:
+            self._discard_successor()
             self.prepared_scale = None
 
     async def process_engine_core_notification(

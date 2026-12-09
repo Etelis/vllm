@@ -19,7 +19,6 @@ from vllm.logger import init_logger
 from vllm.v1.engine import (
     EEPNotificationType,
     ReconfigureDistributedRequest,
-    ReconfigureRankType,
 )
 from vllm.v1.engine.core import DPEngineCoreProc
 
@@ -257,7 +256,11 @@ class ElasticEPScalingState:
         assert self.old_dp_group is not None
 
         if state == ScaleDownRemovingEngineState.PREPARE:
-            assert self.old_dp_group.rank() > 0
+            assert self.reconfig_request is not None
+            assert (
+                self.old_dp_group.rank() > 0
+                or self.reconfig_request.coordinator_addresses
+            )
             self._commit_scale_down(removing=True)
             external_lb = self.vllm_config.parallel_config.data_parallel_external_lb
             if external_lb:
@@ -290,7 +293,7 @@ class ElasticEPScalingState:
 
     @property
     def ready_key(self) -> str:
-        return f"eep_ready/{self.engine_core.dp_rank}"
+        return f"eep_ready/{self.new_parallel_config.data_parallel_group_rank}"
 
     def _mark_ready_for_switch(self) -> None:
         parallel_config = self.new_parallel_config
@@ -412,39 +415,11 @@ class ElasticEPScalingState:
         assert self.reconfig_request is not None and self.old_dp_group is not None
         self._collective_rpc(
             "elastic_ep_execute",
-            args=(
-                "commit_scale_down",
-                self.reconfig_request.new_data_parallel_size,
-                removing,
-            ),
+            args=("commit_scale_down", self.reconfig_request, removing),
         )
         if self.old_dp_group.rank() == 0:
             logger.info("[Elastic EP] EPLB reshuffle completed")
 
     def _update_parallel_config(self):
         assert self.reconfig_request is not None
-        reconfig_request = self.reconfig_request
-        parallel_config = self.vllm_config.parallel_config
-        parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank = reconfig_request.new_data_parallel_rank
-        if (
-            reconfig_request.new_data_parallel_rank_local
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank_local = (
-                reconfig_request.new_data_parallel_rank_local
-            )
-        parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
-        parallel_config._data_parallel_master_port_list = (
-            reconfig_request.new_data_parallel_master_port_list
-        )
-        parallel_config._coord_store_port = reconfig_request.coord_store_port
+        self.reconfig_request.update_parallel_config(self.vllm_config.parallel_config)

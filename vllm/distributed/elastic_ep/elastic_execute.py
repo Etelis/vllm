@@ -54,7 +54,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
-from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
+from vllm.v1.engine import ReconfigureDistributedRequest
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
@@ -288,6 +288,9 @@ class ElasticEPScalingExecutor:
             coord_store_port=reconfig_request.coord_store_port,
             use_all2all=use_all2all,
             enable_eplb=parallel_config.enable_eplb,
+            global_rank=reconfig_request.target_rank(
+                get_world_group().rank, world_size
+            ),
         )
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
@@ -330,7 +333,7 @@ class ElasticEPScalingExecutor:
         )
 
         num_new_workers = new_dp_size - old_dp_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
 
         # Sender-receiver pairing: the first new_workers % old_dp_size
         # senders get (k+1) contiguous receivers, the rest get k
@@ -397,6 +400,9 @@ class ElasticEPScalingExecutor:
             sp_size_=sp_size,
             vllm_parallel_config=parallel_config,
         )
+        # Staging uses the target groups while the serving groups are still active.
+        moe_parallel_config.dp_rank = dp_group.rank_in_group
+        moe_parallel_config.ep_rank = ep_group.rank_in_group
         return replace(
             module.moe_config,
             num_experts=module.moe_config.num_local_experts * ep_group.world_size,
@@ -496,6 +502,8 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
 
     def switch_and_prepare(self) -> tuple[GroupCoordinator | None, ...]:
+        from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
         if not self._can_reuse_fused_moe_kernel():
             self._release_cuda_graphs()
         retired_groups = _replace_active_groups(**pop_standby_groups())
@@ -503,28 +511,16 @@ class ElasticEPScalingExecutor:
         parallel_config = self.worker.vllm_config.parallel_config
         reconfig_request = self.reconfig_request
         assert reconfig_request is not None
-        new_dp_size = reconfig_request.new_data_parallel_size
         new_ep_size = get_ep_group().world_size
-
-        parallel_config.data_parallel_size = new_dp_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank = reconfig_request.new_data_parallel_rank
-        if (
-            reconfig_request.new_data_parallel_rank_local
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            parallel_config.data_parallel_rank_local = (
-                reconfig_request.new_data_parallel_rank_local
-            )
-        parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
+        reconfig_request.update_parallel_config(parallel_config)
+        speculator = self.worker.model_runner.speculator
+        if isinstance(speculator, DraftModelSpeculator):
+            # A different draft DCP size creates a separate parallel config.
+            draft = speculator.vllm_config.parallel_config
+            if draft is not parallel_config:
+                reconfig_request.update_parallel_config(draft)
+            speculator.dp_size = draft.data_parallel_size
+            speculator.dp_rank = draft.data_parallel_group_rank
 
         # Reconfigure MoE modules with new EP size
         moe_modules = [
@@ -634,8 +630,21 @@ class ElasticEPScalingExecutor:
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
 
-    def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
-        self.perform_scale_down_eplb_reshuffle(new_dp_size)
+    def commit_scale_down(
+        self,
+        request: ReconfigureDistributedRequest,
+        removing: bool,
+    ) -> None:
+        eplb_state = self.worker.model_runner.eplb_state
+        if eplb_state is not None:
+            eplb_state.drain_async()
+        ep_size = get_ep_group().world_size
+        ranks_per_dp = ep_size // get_dp_group().world_size
+        self._perform_eplb_reshuffle(
+            rank_mapping={
+                r: request.target_rank(r, ranks_per_dp) for r in range(ep_size)
+            }
+        )
         if removing:
             self.switch_and_remove()
         else:
@@ -647,25 +656,11 @@ class ElasticEPScalingExecutor:
                 self._warm_target_groups(get_dp_group(), get_ep_group())
             self._start_group_cleanup(retired_groups)
 
-    def perform_scale_down_eplb_reshuffle(self, new_dp_size: int) -> None:
-        eplb_state = self.worker.model_runner.eplb_state
-        if eplb_state is not None:
-            eplb_state.drain_async()
-        parallel_config = self.worker.vllm_config.parallel_config
-        tp_size = parallel_config.tensor_parallel_size
-        old_ep_size = parallel_config.data_parallel_size * tp_size
-        new_ep_size = new_dp_size * tp_size
-        rank_mapping = {
-            old_ep_rank: old_ep_rank if old_ep_rank < new_ep_size else -1
-            for old_ep_rank in range(old_ep_size)
-        }
-        self._perform_eplb_reshuffle(rank_mapping=rank_mapping)
-
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
         new_dp_size = dp_group.world_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
 
         # Receive old_dp_size broadcasted during transfer_weights
         old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")

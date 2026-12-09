@@ -100,6 +100,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.coordinator import CoordinatorReconnect
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -1400,7 +1401,9 @@ class EngineCoreProc(EngineCore):
         engine_index: int = 0,
     ):
         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
-        self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes]()
+        self.output_queue = queue.Queue[
+            tuple[int, EngineCoreOutputs] | CoordinatorReconnect | bytes
+        ]()
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
@@ -2297,15 +2300,11 @@ class EngineCoreProc(EngineCore):
             if coord_input_address is None:
                 coord_socket = None
             else:
-                coord_socket = stack.enter_context(
-                    make_zmq_socket(
-                        ctx,
-                        coord_input_address,
-                        zmq.XSUB,
-                        identity=identity,
-                        bind=False,
-                    )
+                coord_socket = make_zmq_socket(
+                    ctx, coord_input_address, zmq.XSUB, identity=identity, bind=False
                 )
+                # EEP can replace this socket while the engine is paused.
+                stack.callback(lambda: coord_socket and coord_socket.close(linger=0))
                 # Send subscription message to coordinator.
                 coord_socket.send(b"\x01")
 
@@ -2360,6 +2359,12 @@ class EngineCoreProc(EngineCore):
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
+                        if method == "reconnect_eep_coordinator":
+                            assert coord_socket is not None
+                            coord_socket = CoordinatorReconnect.switch_input(
+                                self, coord_socket, poller, client_idx, call_id, *args
+                            )
+                            break  # Discard events for the previous socket.
                         if method == FT_UTILITY_METHOD:
                             self.ft_sentinel.handle_command(
                                 client_idx, call_id, args[0]
@@ -2414,6 +2419,10 @@ class EngineCoreProc(EngineCore):
 
             while True:
                 output = self.output_queue.get()
+                if isinstance(output, CoordinatorReconnect):
+                    assert coord_socket is not None
+                    output.switch_output(coord_socket)
+                    continue
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
                         socket.send(output)
@@ -2741,7 +2750,7 @@ class DPEngineCoreProc(EngineCoreProc):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         # Configure GPUs and stateless process group for data parallel.
         parallel_config = vllm_config.parallel_config
-        dp_rank = parallel_config.data_parallel_rank
+        dp_rank = parallel_config.data_parallel_group_rank
         dp_size = parallel_config.data_parallel_size
         local_dp_rank = parallel_config.data_parallel_rank_local
 
@@ -3012,24 +3021,7 @@ class DPEngineCoreProc(EngineCoreProc):
 
         new_parallel_config = deepcopy(self.vllm_config.parallel_config)
         old_dp_size = new_parallel_config.data_parallel_size
-        new_parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            new_parallel_config.data_parallel_rank = (
-                reconfig_request.new_data_parallel_rank
-            )
-        new_parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        new_parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
-        new_parallel_config._data_parallel_master_port_list = (
-            reconfig_request.new_data_parallel_master_port_list
-        )
-        new_parallel_config._coord_store_port = reconfig_request.coord_store_port
+        reconfig_request.update_parallel_config(new_parallel_config)
 
         is_scale_down = reconfig_request.new_data_parallel_size < old_dp_size
         is_shutdown = (
@@ -3075,7 +3067,7 @@ class DPEngineCoreProc(EngineCoreProc):
         2) Both scale up/down: to notify EngineCoreClient that existing
            core engines have already switched to the new parallel setup.
         """
-        dp_rank = self.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.vllm_config.parallel_config.data_parallel_group_rank
         notification_data = (notification_type.value, dp_rank)
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(

@@ -60,9 +60,12 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
+    removed = body.get("removed_dp_ranks")
+    if "removed_dp_ranks" in body and not isinstance(removed, list):
+        raise HTTPException(status_code=400, detail="removed_dp_ranks must be a list")
     client = engine_client(raw_request)
     try:
-        await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
+        await client.scale_elastic_ep(new_data_parallel_size, drain_timeout, removed)
         return JSONResponse(
             {
                 "message": f"Scaled to {new_data_parallel_size} data parallel engines",

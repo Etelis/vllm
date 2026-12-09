@@ -198,6 +198,25 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 
+With external load balancing, send the same `POST /scale_elastic_ep` to every
+current DP rank. To remove rank 1 from a three-rank group, use
+`{"new_data_parallel_size": 2, "removed_dp_ranks": [1]}`. Ranks 0 and 2 keep
+their IDs. Omitting `removed_dp_ranks` removes the highest active ranks first.
+
+Keep all participants alive until the resize succeeds. If the coordinator is
+leaving, the lowest surviving rank takes over. To grow, send the target size to
+the active frontends and launch the new workers with that same
+`--data-parallel-size`, `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`,
+`--data-parallel-external-lb` and
+`--data-parallel-address` pointing to the current coordinator. vLLM assigns
+the lowest free slots. In this example the first joining worker gets rank 1.
+To retry an automatic assignment in the same resize, keep the same hostname
+and serving port (or Unix socket path). An explicit join can claim a free slot
+or retry its own reservation. An automatic join may have already reserved it.
+Selected removal requires at least two surviving DP ranks. The
+`allgather_reducescatter` backend supports interior and leader removal. Other
+backends keep their existing scale-up and trailing-rank scale-down behavior.
+
 ## Process Checkpoint APIs
 
 For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts, so its state is `prepared`, never `running`, until `/checkpoint/restore`. Wait for `/checkpoint/status` to return 200 before capturing. With a KV connector, the engine prepares only if the connector supports it. `NixlConnector` needs `--checkpoint-prepare-on-startup` and does not support push mode. Each restore gives the startup KV engine id a new random suffix, so restored replicas get distinct `remote_engine_id` values and repeated restores do not lengthen it.

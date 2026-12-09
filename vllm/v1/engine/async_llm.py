@@ -1429,17 +1429,44 @@ class AsyncLLM(EngineClient):
             raise
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        removed_dp_ranks: list[int] | None = None,
     ):
         """Scale the elastic EP data parallel size."""
         async with self._elastic_ep_lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            await self._scale_elastic_ep(
+                new_data_parallel_size, drain_timeout, removed_dp_ranks
+            )
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        removed_dp_ranks: list[int] | None = None,
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
+        if removed_dp_ranks is not None and not (
+            parallel_config.enable_elastic_ep
+            and parallel_config.data_parallel_external_lb
+        ):
+            raise ValueError("Selected rank removal requires external Elastic EP")
+        new_dp_slots = None
+        if parallel_config.data_parallel_external_lb:
+            from vllm.distributed.elastic_ep.external_elastic_ep import (
+                target_dp_slots,
+            )
+
+            parallel_config.validate_elastic_ep_size(new_data_parallel_size)
+            slots = parallel_config._eep_slots or tuple(range(old_data_parallel_size))
+            new_dp_slots = target_dp_slots(
+                slots,
+                new_data_parallel_size,
+                removed_dp_ranks,
+                parallel_config.all2all_backend,
+            )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1455,7 +1482,7 @@ class AsyncLLM(EngineClient):
             # unregister during initialization. Need to understand
             # the intended behavior here better.
             self.logger_manager = self._new_logger_manager(
-                engine_idxs=list(range(new_data_parallel_size))
+                engine_idxs=list(new_dp_slots or range(new_data_parallel_size))
             )
             # Update the mutable ref so output_handler picks up the
             # new logger without creating a circular reference via self.
@@ -1463,16 +1490,15 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        await self.engine_core.prepare_elastic_ep(new_data_parallel_size, new_dp_slots)
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
             await self._drain_requests_for_elastic_ep(drain_timeout)
 
         rank_will_retire = (
-            parallel_config.data_parallel_external_lb
-            and new_data_parallel_size < old_data_parallel_size
-            and parallel_config.data_parallel_rank >= new_data_parallel_size
+            new_dp_slots is not None
+            and parallel_config.data_parallel_rank not in new_dp_slots
         )
         if rank_will_retire:
             set_elastic_ep_rank_retired(True)

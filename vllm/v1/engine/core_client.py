@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    target_dp_slots,
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
@@ -294,7 +295,9 @@ class EngineCoreClient(ABC):
     async def commit_elastic_ep(self) -> None:
         raise NotImplementedError
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, new_dp_slots: tuple[int, ...] | None = None
+    ) -> None:
         raise NotImplementedError
 
     async def abort_external_elastic_ep(self, error: str) -> None:
@@ -1611,11 +1614,11 @@ class DPAsyncMPClient(AsyncMPClient):
         if resources.stats_update_task is not None:
             return
 
-        assert self.stats_update_address is not None
-        stats_addr: str = self.stats_update_address
         assert len(self.engine_ranks_managed) > 0
 
         async def run_engine_stats_update_task():
+            stats_addr = self.stats_update_address
+            assert stats_addr is not None
             with (
                 make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0) as socket,
                 make_zmq_socket(
@@ -1642,7 +1645,7 @@ class DPAsyncMPClient(AsyncMPClient):
                         # Update engine_ranks_managed and count_slice
                         parallel_config = self.vllm_config.parallel_config
                         dp_size = parallel_config.data_parallel_size
-                        dp_rank = parallel_config.data_parallel_rank
+                        dp_rank = parallel_config.data_parallel_group_rank
                         assert dp_rank == 0
                         assert dp_size == new_engine_count
                         assert not parallel_config.data_parallel_hybrid_lb
@@ -1765,15 +1768,24 @@ class DPAsyncMPClient(AsyncMPClient):
         assert coordinator is not None
         return coordinator
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, new_dp_slots: tuple[int, ...] | None = None
+    ) -> None:
+        parallel_config = self.vllm_config.parallel_config
+        cur_data_parallel_size = parallel_config.data_parallel_size
 
         assert new_data_parallel_size != cur_data_parallel_size, (
             f"new_data_parallel_size {new_data_parallel_size} must be "
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
+        parallel_config.validate_elastic_ep_size(new_data_parallel_size)
+        if new_dp_slots is None:
+            slots = parallel_config._eep_slots or tuple(range(cur_data_parallel_size))
+            new_dp_slots = target_dp_slots(
+                slots, new_data_parallel_size, None, parallel_config.all2all_backend
+            )
         await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
+            cur_data_parallel_size, new_data_parallel_size, new_dp_slots
         )
 
     async def commit_elastic_ep(self) -> None:
@@ -2019,7 +2031,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
         self._prepared_elastic_ep = None
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self, new_data_parallel_size: int, new_dp_slots: tuple[int, ...] | None = None
+    ) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
         if (prepared := self._prepared_elastic_ep) is not None:
             if prepared[0] == new_data_parallel_size:
@@ -2030,12 +2044,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             "Only ray DP backend supports scaling elastic EP"
         )
         parallel_config = self.vllm_config.parallel_config
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
+        parallel_config.validate_elastic_ep_size(new_data_parallel_size)
         num_experts = self.vllm_config.model_config.get_num_experts()
         num_physical_experts = (
             num_experts + parallel_config.eplb_config.num_redundant_experts
