@@ -142,11 +142,11 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         if target_ep_size > state.connected_ep_size:
             self._connect_to_ep_size(target_ep_size, make_active=False)
 
-    def stage_ep_size(self) -> None:
+    def stage_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
         with MooncakeEPAll2AllManager._lock:
             self._stage_ep_size()
 
-    def commit_ep_size(self) -> None:
+    def commit_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
         """Commit the staged EP size to the active communication set."""
         with MooncakeEPAll2AllManager._lock:
             assert MooncakeEPAll2AllManager._buffer is not None

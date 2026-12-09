@@ -214,7 +214,8 @@ To retry an automatic assignment in the same resize, keep the same hostname
 and serving port (or Unix socket path). An explicit join can claim a free slot
 or retry its own reservation. An automatic join may have already reserved it.
 Selected removal requires at least two surviving DP ranks. The
-`allgather_reducescatter` backend supports interior and leader removal. Other
+`allgather_reducescatter` and `nixl_ep` backends support interior and leader removal.
+NIXL EP keeps the surviving workers’ captured CUDA graphs across the resize. Other
 backends keep their existing scale-up and trailing-rank scale-down behavior.
 
 ## Process Checkpoint APIs

@@ -54,9 +54,9 @@ def target_dp_slots(
             raise ValueError(
                 "Selected rank removal requires at least two surviving DP ranks"
             )
-        if backend != "allgather_reducescatter" and set(removed) != set(
-            current[new_size:]
-        ):
+        if backend not in ("allgather_reducescatter", "nixl_ep") and set(
+            removed
+        ) != set(current[new_size:]):
             raise ValueError(f"{backend} only supports removing trailing DP ranks")
     if new_size >= len(current):
         free = (slot for slot in range(new_size) if slot not in current)

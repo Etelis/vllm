@@ -79,9 +79,11 @@ class NixlEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         global_to_physical: torch.Tensor | None = None,
         physical_to_global: torch.Tensor | None = None,
         local_expert_global_ids: torch.Tensor | None = None,
+        expert_slots: torch.Tensor | None = None,
     ):
         super().__init__()
 
+        self.expert_slots = expert_slots
         self.buffer = buffer
         self.max_tokens_per_rank = max_tokens_per_rank
         self.use_fp8_dispatch = use_fp8_dispatch
@@ -142,9 +144,11 @@ class NixlEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return NIXL_EP_TOPK_INDICES_DTYPE
 
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        if self.global_to_physical is None:
-            return topk_ids
-        return torch.where(topk_ids >= 0, self.global_to_physical[topk_ids], -1)
+        if self.global_to_physical is not None:
+            topk_ids = torch.where(topk_ids >= 0, self.global_to_physical[topk_ids], -1)
+        if self.expert_slots is not None:
+            return torch.where(topk_ids >= 0, self.expert_slots[topk_ids], -1)
+        return topk_ids
 
     def _do_quant(
         self,
