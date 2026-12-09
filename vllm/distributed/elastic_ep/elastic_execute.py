@@ -295,7 +295,7 @@ class ElasticEPScalingExecutor:
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
-        all2all_manager.stage_ep_size()
+        all2all_manager.stage_ep_size(reconfig_request.new_dp_slots)
         if not self._can_reuse_fused_moe_kernel():
             self.stage_standby_moe_quant_methods(all2all_manager)
         self._prepare_eplb_communicator(get_standby_eplb_group())
@@ -568,7 +568,7 @@ class ElasticEPScalingExecutor:
                 num_local_physical_experts=num_local_experts,
             )
             self._commit_staged_moe_quant_methods()
-            get_ep_all2all_manager().commit_ep_size()
+            get_ep_all2all_manager().commit_ep_size(reconfig_request.new_dp_slots)
             # Legacy modular methods need to be recreated for the new EP size.
             for module in moe_modules:
                 if getattr(module._quant_method, "wraps_legacy_quant_method", False):

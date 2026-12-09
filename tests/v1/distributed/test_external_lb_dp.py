@@ -176,8 +176,8 @@ def test_normalize_selected_shrink():
     assert target_dp_slots((2, 3, 0, 1), 2, None, "allgather_reducescatter") == (0, 1)
 
 
-@pytest.mark.parametrize("backend", ["nixl_ep", "mooncake_ep"])
-def test_dense_backend_keeps_ordinary_eep_resize(backend):
+def test_dense_backend_keeps_ordinary_eep_resize():
+    backend = "mooncake_ep"
     slots = (0, 1, 2, 3)
     assert target_dp_slots(slots, 2, None, backend) == (0, 1)
     assert target_dp_slots(slots, 2, [3, 2], backend) == (0, 1)
@@ -241,6 +241,34 @@ def test_concurrent_external_joins_reserve_distinct_slots(requested):
             reserve_join_slot("127.0.0.1", port, 4, 3, b"worker-three")
     finally:
         server.stop()
+
+
+def test_nixl_ep_buffer_keeps_expert_addresses_across_resize(monkeypatch):
+    from unittest.mock import Mock, call
+
+    from vllm.distributed.device_communicators.all2all import _NixlEPBufferState
+
+    transport = Mock()
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    state = _NixlEPBufferState(transport, (0, 1, 2), 3, 2, False, torch.int64)
+    # Use CPU storage to check the same in-place lookup update used by CUDA graphs.
+    addresses = state.expert_slots = torch.empty(6, dtype=torch.int64)
+    state.commit((0, 2), None)
+    transport.disconnect_ranks.assert_called_once_with([1])
+    assert addresses[:4].tolist() == [0, 1, 4, 5]
+
+    slots = (0, 2, 1)
+    state.stage(slots, None)
+    assert state.active == (0, 2)
+    assert addresses[:4].tolist() == [0, 1, 4, 5]
+    state.commit(slots, None)
+    assert transport.connect_ranks.call_args_list == [
+        call([0, 1, 2]),
+        call([1], activate=False),
+    ]
+    transport.update_mask_buffer.assert_called_once_with(1, mask=False)
+    assert state.expert_slots is addresses
+    assert addresses.tolist() == [0, 1, 4, 5, 2, 3]
 
 
 def test_selected_shrink_preserves_ep_lane_order():
@@ -498,16 +526,42 @@ def _wait_for_scale_requests_to_start(
     os.getenv("VLLM_USE_RUST_FRONTEND") == "1",
     reason="Elastic EP scaling is not supported by the Rust frontend",
 )
-@pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
-def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
+@pytest.mark.parametrize(
+    ("departing", "backend"),
+    [
+        pytest.param(None, "allgather_reducescatter", id="append"),
+        pytest.param(1, "allgather_reducescatter", id="middle"),
+        pytest.param(0, "allgather_reducescatter", id="leader"),
+        pytest.param(1, "nixl_ep", id="middle-nixl"),
+        pytest.param(0, "nixl_ep", id="leader-nixl"),
+    ],
+)
+def test_external_lb_elastic_ep_scale_up(
+    default_server_args, departing, backend
+) -> None:
+    from vllm.utils.import_utils import has_nixl_ep
+
+    if backend == "nixl_ep" and not has_nixl_ep():
+        pytest.skip("NIXL EP is not installed")
     initial_size = 2 if departing is None else 3
     server_args = default_server_args.copy()
+    if backend != "allgather_reducescatter":
+        server_args.remove("--enforce-eager")
+        server_args += [
+            "--compilation-config",
+            json.dumps(
+                {
+                    "cudagraph_mode": "FULL_DECODE_ONLY",
+                    "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+                }
+            ),
+        ]
     server_args += [
         "--kv-cache-memory-bytes",
         "1G",
         "--enable-expert-parallel",
         "--all2all-backend",
-        "allgather_reducescatter",
+        backend,
         "--attention-backend",
         "TRITON_MLA",
         "--enable-elastic-ep",
@@ -554,7 +608,7 @@ def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None
             (s for s, _ in server_manager.servers),
             key=lambda s: _get_parallel_config(s)["data_parallel_rank"],
         )
-        if departing == 1:
+        if departing == 1 and backend == "allgather_reducescatter":
             # Delay the disagreeing rank until the leader has published its epoch.
             conflicting = [
                 executor.submit(_send_scale_command, servers[r], 2, [1]) for r in (0, 2)

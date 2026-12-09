@@ -182,10 +182,10 @@ class All2AllManagerBase:
     def destroy(self):
         pass
 
-    def stage_ep_size(self) -> None:
+    def stage_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
         pass
 
-    def commit_ep_size(self) -> None:
+    def commit_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
         pass
 
     @contextmanager

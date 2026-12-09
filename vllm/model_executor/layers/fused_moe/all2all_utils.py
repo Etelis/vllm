@@ -556,6 +556,7 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.max_num_ep_ranks,
             expert_capacity=(moe.num_local_experts * all2all_manager.max_num_ep_ranks),
             use_fp8_dispatch=use_fp8_dispatch,
+            expert_slots=all2all_manager.expert_slots,
             global_to_physical=global_to_physical,
             physical_to_global=physical_to_global,
             local_expert_global_ids=local_expert_global_ids,

@@ -430,12 +430,82 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         DeepEPLLAll2AllManager._last_mask[rank] = int(masked)
 
 
-@dataclass(slots=True)
+def _nixl_ep_slots(dp_slots: tuple[int, ...], ep_size: int) -> tuple[int, ...]:
+    if not dp_slots:
+        return tuple(range(ep_size))
+    lanes, remainder = divmod(ep_size, len(dp_slots))
+    assert lanes and not remainder
+    return tuple(slot * lanes + lane for slot in dp_slots for lane in range(lanes))
+
+
 class _NixlEPBufferState:
-    buffer: Any
-    max_num_ep_ranks: int
-    connected_ep_size: int
-    active_ep_size: int
+    """Membership and expert addresses of a persistent NIXL EP buffer."""
+
+    def __init__(
+        self,
+        buffer: Any,
+        slots: tuple[int, ...],
+        capacity: int,
+        local_experts: int,
+        external_eep: bool,
+        index_dtype: torch.dtype,
+    ):
+        self.buffer = buffer
+        self.max_num_ep_ranks = capacity
+        self.local_experts = local_experts
+        self.connected = set(slots)
+        self.active = slots
+        self.expert_slots = (
+            torch.empty(capacity * local_experts, device="cuda", dtype=index_dtype)
+            if external_eep
+            else None
+        )
+        self._update_expert_slots(slots)
+        buffer.connect_ranks(list(slots))
+
+    @property
+    def active_ep_size(self) -> int:
+        return max(self.active) + 1
+
+    def expected_mask(self) -> torch.Tensor:
+        active = set(self.active)
+        return torch.tensor(
+            [int(slot not in active) for slot in range(self.active_ep_size)],
+            device="cuda",
+            dtype=torch.int32,
+        )
+
+    def _update_expert_slots(self, slots: tuple[int, ...]) -> None:
+        if self.expert_slots is None:
+            return
+        addresses = [
+            slot * self.local_experts + i
+            for slot in slots
+            for i in range(self.local_experts)
+        ]
+        self.expert_slots[: len(addresses)].copy_(
+            torch.tensor(addresses, dtype=self.expert_slots.dtype)
+        )
+
+    def stage(self, slots: tuple[int, ...], store) -> None:
+        joining = sorted(set(slots) - self.connected)
+        if joining:
+            self.buffer.set_tcp_store_group(store)
+            self.buffer.connect_ranks(joining, activate=False)
+            self.connected.update(joining)
+
+    def commit(self, slots: tuple[int, ...], store) -> None:
+        self.stage(slots, store)
+        self.buffer.set_tcp_store_group(store)
+        retiring = sorted(self.connected.difference(slots))
+        if retiring:
+            self.buffer.disconnect_ranks(retiring)
+            self.connected.difference_update(retiring)
+        for slot in sorted(set(slots).difference(self.active)):
+            self.buffer.update_mask_buffer(slot, mask=False)
+        self._update_expert_slots(slots)
+        torch.accelerator.synchronize()
+        self.active = slots
 
 
 class NixlEPAll2AllManager(All2AllManagerBase):
@@ -469,6 +539,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         token_hidden_size: int,
         num_experts_per_rank: int,
     ) -> None:
+        import nixl_ep
         from nixl_ep import Buffer  # type: ignore[import-not-found]
 
         parallel_config = get_current_vllm_config().parallel_config
@@ -489,8 +560,9 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         assert NixlEPAll2AllManager._buffer is None, (
             "NIXL EP buffer already initialized"
         )
+        slots = _nixl_ep_slots(parallel_config._eep_slots, self.world_size)
         buffer = Buffer(
-            rank=self.rank,
+            rank=slots[self.rank],
             tcp_store_group=self.tcp_store_group.store,
         )
         buffer.update_memory_buffers(
@@ -498,84 +570,45 @@ class NixlEPAll2AllManager(All2AllManagerBase):
             num_experts_per_rank=num_experts_per_rank,
             num_rdma_bytes=num_rdma_bytes,
         )
-        ranks_to_connect = list(range(self.world_size))
-        buffer.connect_ranks(ranks_to_connect)
         NixlEPAll2AllManager._buffer = _NixlEPBufferState(
-            buffer=buffer,
-            max_num_ep_ranks=max_num_ep_ranks,
-            connected_ep_size=self.world_size,
-            active_ep_size=self.world_size,
+            buffer,
+            slots,
+            max_num_ep_ranks,
+            num_experts_per_rank,
+            parallel_config.enable_elastic_ep
+            and parallel_config.data_parallel_external_lb,
+            getattr(nixl_ep, "topk_idx_t", torch.int64),
         )
+        NixlEPAll2AllManager._last_mask = NixlEPAll2AllManager._buffer.expected_mask()
 
-    def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        if ep_size <= state.connected_ep_size:
-            return
+    @property
+    def expert_slots(self) -> torch.Tensor | None:
+        assert self._buffer is not None
+        return self._buffer.expert_slots
 
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_connect = list(range(state.connected_ep_size, ep_size))
-        state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
-        state.connected_ep_size = ep_size
-        if make_active:
-            state.active_ep_size = ep_size
+    def stage_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
+        with self._lock:
+            assert self._buffer is not None
+            self._buffer.stage(
+                _nixl_ep_slots(dp_slots, self.world_size), self.tcp_store_group.store
+            )
 
-    def _disconnect_to_ep_size(self, ep_size: int) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        if ep_size >= state.connected_ep_size:
-            return
-
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_disconnect = list(range(ep_size, state.connected_ep_size))
-        state.buffer.disconnect_ranks(ranks_to_disconnect)
-        state.connected_ep_size = ep_size
-        state.active_ep_size = min(state.active_ep_size, ep_size)
-
-    def _unmask_connected_ranks(self, target_ep_size: int) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        if target_ep_size <= state.active_ep_size:
-            return
-        assert state.connected_ep_size >= target_ep_size
-
-        for rank in range(state.active_ep_size, target_ep_size):
-            state.buffer.update_mask_buffer(rank, mask=False)
-        torch.accelerator.synchronize()
-        state.active_ep_size = target_ep_size
-
-    def _stage_ep_size(self) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        target_ep_size = self.world_size
-
-        # Scale-up can safely connect standby ranks while leaving them masked.
-        # Scale-down must not disconnect active ranks until commit.
-        if target_ep_size > state.connected_ep_size:
-            self._connect_to_ep_size(target_ep_size, make_active=False)
-
-    def stage_ep_size(self) -> None:
-        with NixlEPAll2AllManager._lock:
-            self._stage_ep_size()
-
-    def commit_ep_size(self) -> None:
-        """Commit the staged EP size to the active communication set."""
-        with NixlEPAll2AllManager._lock:
-            assert NixlEPAll2AllManager._buffer is not None
-            state = NixlEPAll2AllManager._buffer
-            target_ep_size = self.world_size
-
-            if target_ep_size < state.connected_ep_size:
-                self._disconnect_to_ep_size(target_ep_size)
-            elif target_ep_size > state.connected_ep_size:
-                self._connect_to_ep_size(target_ep_size, make_active=True)
-
-            self._unmask_connected_ranks(target_ep_size)
+    def commit_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
+        with self._lock:
+            assert self._buffer is not None
+            self._buffer.commit(
+                _nixl_ep_slots(dp_slots, self.world_size), self.tcp_store_group.store
+            )
+            NixlEPAll2AllManager._last_mask = self._buffer.expected_mask()
 
     @contextmanager
     def mask_remote_ranks(self) -> Generator[None]:
-        peers = [rank for rank in range(self.world_size) if rank != self.rank]
+        assert self._buffer is not None
+        peers = [
+            slot
+            for slot in self._buffer.active
+            if slot != self._buffer.active[self.rank]
+        ]
         assert NixlEPAll2AllManager._buffer is not None
         buffer = NixlEPAll2AllManager._buffer.buffer
         for rank in peers:
