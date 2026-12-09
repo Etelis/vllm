@@ -37,6 +37,7 @@ def target_dp_slots(
     current: tuple[int, ...],
     new_size: int,
     removed: list[int] | None,
+    backend: str,
 ) -> tuple[int, ...]:
     """Stable slot at each dense group position in the next generation."""
     if removed is not None:
@@ -53,6 +54,10 @@ def target_dp_slots(
             raise ValueError(
                 "Selected rank removal requires at least two surviving DP ranks"
             )
+        if backend != "allgather_reducescatter" and set(removed) != set(
+            current[new_size:]
+        ):
+            raise ValueError(f"{backend} only supports removing trailing DP ranks")
     if new_size >= len(current):
         free = (slot for slot in range(new_size) if slot not in current)
         return (*current, *itertools.islice(free, new_size - len(current)))

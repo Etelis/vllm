@@ -132,7 +132,7 @@ steps:
     pytest -v -s
     tests/v1/distributed/test_external_lb_dp.py::test_normalize_selected_shrink
     tests/v1/distributed/test_external_lb_dp.py::test_selected_shrink_preserves_ep_lane_order
-    tests/v1/distributed/test_external_lb_dp.py::test_persistent_ep_buffer_keeps_expert_addresses_across_resize
+    tests/v1/distributed/test_external_lb_dp.py::test_dense_backend_keeps_ordinary_eep_resize
     tests/v1/distributed/test_external_lb_dp.py::test_refill_lowest_slots_and_hand_off_to_lowest_survivor
     tests/v1/distributed/test_external_lb_dp.py::test_concurrent_external_joins_reserve_distinct_slots
     tests/v1/distributed/test_external_lb_dp.py::test_external_lb_elastic_ep_scale_up

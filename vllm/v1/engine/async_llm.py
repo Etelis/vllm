@@ -1467,7 +1467,10 @@ class AsyncLLM(EngineClient):
                 )
             slots = parallel_config._eep_slots or tuple(range(old_data_parallel_size))
             new_dp_slots = target_dp_slots(
-                slots, new_data_parallel_size, removed_dp_ranks
+                slots,
+                new_data_parallel_size,
+                removed_dp_ranks,
+                parallel_config.all2all_backend,
             )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(

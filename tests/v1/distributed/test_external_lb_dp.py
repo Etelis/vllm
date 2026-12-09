@@ -148,21 +148,31 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 def test_normalize_selected_shrink():
     slots = (0, 1, 2, 3)
     with pytest.raises(ValueError, match="at least two surviving DP ranks"):
-        target_dp_slots(slots, 1, [1, 2, 3])
+        target_dp_slots(slots, 1, [1, 2, 3], "allgather_reducescatter")
     for removed in ([1], [1, 1], [-1, 2], [0, 4], [False, 2]):
         with pytest.raises(ValueError, match="exactly the departing DP ranks"):
-            target_dp_slots(slots, 2, removed)
-    assert target_dp_slots(slots, 2, [2, 0]) == (1, 3)
-    assert target_dp_slots(slots, 2, [3, 2]) == (0, 1)
-    assert target_dp_slots((2, 3, 0, 1), 2, None) == (0, 1)
+            target_dp_slots(slots, 2, removed, "allgather_reducescatter")
+    assert target_dp_slots(slots, 2, [2, 0], "allgather_reducescatter") == (1, 3)
+    assert target_dp_slots(slots, 2, [3, 2], "allgather_reducescatter") == (0, 1)
+    assert target_dp_slots((2, 3, 0, 1), 2, None, "allgather_reducescatter") == (0, 1)
+
+
+@pytest.mark.parametrize("backend", ["nixl_ep", "mooncake_ep"])
+def test_dense_backend_keeps_ordinary_eep_resize(backend):
+    slots = (0, 1, 2, 3)
+    assert target_dp_slots(slots, 2, None, backend) == (0, 1)
+    assert target_dp_slots(slots, 2, [3, 2], backend) == (0, 1)
+    assert target_dp_slots((0, 1), 4, None, backend) == slots
+    with pytest.raises(ValueError, match="only supports removing trailing DP ranks"):
+        target_dp_slots(slots, 2, [1, 3], backend)
 
 
 def test_refill_lowest_slots_and_hand_off_to_lowest_survivor():
-    slots = target_dp_slots((0, 1, 2, 3), 2, [0, 1])
+    slots = target_dp_slots((0, 1, 2, 3), 2, [0, 1], "allgather_reducescatter")
     assert slots == (2, 3)
-    slots = target_dp_slots(slots, 4, None)
+    slots = target_dp_slots(slots, 4, None, "allgather_reducescatter")
     assert slots == (2, 3, 0, 1)
-    assert target_dp_slots(slots, 3, [2]) == (0, 3, 1)
+    assert target_dp_slots(slots, 3, [2], "allgather_reducescatter") == (0, 3, 1)
 
 
 @pytest.mark.parametrize("requested", [None, 1])
@@ -212,34 +222,6 @@ def test_concurrent_external_joins_reserve_distinct_slots(requested):
             reserve_join_slot("127.0.0.1", port, 4, 3, b"worker-three")
     finally:
         server.stop()
-
-
-def test_persistent_ep_buffer_keeps_expert_addresses_across_resize(monkeypatch):
-    from unittest.mock import Mock, call
-
-    from vllm.distributed.elastic_ep.buffer import ElasticEPBuffer
-
-    transport = Mock()
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    state = ElasticEPBuffer(transport, (0, 1, 2), 3, 2, False, torch.int64)
-    # Use CPU storage to check the same in-place lookup update used by CUDA graphs.
-    addresses = state.expert_slots = torch.empty(6, dtype=torch.int64)
-    state.commit((0, 2), None)
-    transport.disconnect_ranks.assert_called_once_with([1])
-    assert addresses[:4].tolist() == [0, 1, 4, 5]
-
-    slots = (0, 2, 1)
-    state.stage(slots, None)
-    assert state.active == (0, 2)
-    assert addresses[:4].tolist() == [0, 1, 4, 5]
-    state.commit(slots, None)
-    assert transport.connect_ranks.call_args_list == [
-        call([0, 1, 2]),
-        call([1], activate=False),
-    ]
-    transport.update_mask_buffer.assert_called_once_with(1, mask=False)
-    assert state.expert_slots is addresses
-    assert addresses.tolist() == [0, 1, 4, 5, 2, 3]
 
 
 def test_selected_shrink_preserves_ep_lane_order():
@@ -496,44 +478,16 @@ def _wait_for_scale_requests_to_start(
     os.getenv("VLLM_USE_RUST_FRONTEND") == "1",
     reason="Elastic EP scaling is not supported by the Rust frontend",
 )
-@pytest.mark.parametrize(
-    ("departing", "backend"),
-    [
-        pytest.param(None, "allgather_reducescatter", id="append"),
-        pytest.param(1, "allgather_reducescatter", id="middle"),
-        pytest.param(0, "allgather_reducescatter", id="leader"),
-        pytest.param(1, "nixl_ep", id="middle-nixl"),
-        pytest.param(0, "mooncake_ep", id="leader-mooncake"),
-    ],
-)
-def test_external_lb_elastic_ep_scale_up(
-    default_server_args, departing, backend
-) -> None:
-    from vllm.utils.import_utils import has_mooncake_ep, has_nixl_ep
-
-    if backend == "nixl_ep" and not has_nixl_ep():
-        pytest.skip("NIXL EP is not installed")
-    if backend == "mooncake_ep" and not has_mooncake_ep():
-        pytest.skip("Mooncake EP is not installed")
+@pytest.mark.parametrize("departing", [None, 1, 0], ids=["append", "middle", "leader"])
+def test_external_lb_elastic_ep_scale_up(default_server_args, departing) -> None:
     initial_size = 2 if departing is None else 3
     server_args = default_server_args.copy()
-    if backend != "allgather_reducescatter":
-        server_args.remove("--enforce-eager")
-        server_args += [
-            "--compilation-config",
-            json.dumps(
-                {
-                    "cudagraph_mode": "FULL_DECODE_ONLY",
-                    "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
-                }
-            ),
-        ]
     server_args += [
         "--kv-cache-memory-bytes",
         "1G",
         "--enable-expert-parallel",
         "--all2all-backend",
-        backend,
+        "allgather_reducescatter",
         "--attention-backend",
         "TRITON_MLA",
         "--enable-elastic-ep",
@@ -580,7 +534,7 @@ def test_external_lb_elastic_ep_scale_up(
             (s for s, _ in server_manager.servers),
             key=lambda s: _get_parallel_config(s)["data_parallel_rank"],
         )
-        if departing == 1 and backend == "allgather_reducescatter":
+        if departing == 1:
             # Delay the disagreeing rank until the leader has published its epoch.
             conflicting = [
                 executor.submit(_send_scale_command, servers[r], 2, [1]) for r in (0, 2)

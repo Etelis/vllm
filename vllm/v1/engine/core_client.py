@@ -1780,7 +1780,9 @@ class DPAsyncMPClient(AsyncMPClient):
         )
         if new_dp_slots is None:
             slots = parallel_config._eep_slots or tuple(range(cur_data_parallel_size))
-            new_dp_slots = target_dp_slots(slots, new_data_parallel_size, None)
+            new_dp_slots = target_dp_slots(
+                slots, new_data_parallel_size, None, parallel_config.all2all_backend
+            )
         await self._get_external_eep_coordinator().prepare(
             cur_data_parallel_size, new_data_parallel_size, new_dp_slots
         )
