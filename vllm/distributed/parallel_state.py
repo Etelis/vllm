@@ -1920,7 +1920,7 @@ def init_distributed_environment(
         parallel_config = config.parallel_config
         # adjust to take into account data parallelism
         # offset the rank by the data parallel rank
-        rank = parallel_config.data_parallel_group_rank * world_size + rank
+        rank = parallel_config.data_parallel_rank * world_size + rank
         # adjust the world size to take into account data parallelism
         world_size = parallel_config.world_size_across_dp
 

@@ -1459,12 +1459,7 @@ class AsyncLLM(EngineClient):
                 target_dp_slots,
             )
 
-            if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-                raise ValueError(
-                    f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                    "--elastic-ep-max-dp-size is "
-                    f"{parallel_config.elastic_ep_max_dp_size}."
-                )
+            parallel_config.validate_elastic_ep_size(new_data_parallel_size)
             slots = parallel_config._eep_slots or tuple(range(old_data_parallel_size))
             new_dp_slots = target_dp_slots(
                 slots,

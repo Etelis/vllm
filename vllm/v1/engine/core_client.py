@@ -1778,6 +1778,7 @@ class DPAsyncMPClient(AsyncMPClient):
             f"new_data_parallel_size {new_data_parallel_size} must be "
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
+        parallel_config.validate_elastic_ep_size(new_data_parallel_size)
         if new_dp_slots is None:
             slots = parallel_config._eep_slots or tuple(range(cur_data_parallel_size))
             new_dp_slots = target_dp_slots(
@@ -2043,12 +2044,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             "Only ray DP backend supports scaling elastic EP"
         )
         parallel_config = self.vllm_config.parallel_config
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
+        parallel_config.validate_elastic_ep_size(new_data_parallel_size)
         num_experts = self.vllm_config.model_config.get_num_experts()
         num_physical_experts = (
             num_experts + parallel_config.eplb_config.num_redundant_experts
