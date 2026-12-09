@@ -2032,8 +2032,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self, new_data_parallel_size: int, new_dp_slots: tuple[int, ...] | None = None
     ) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
-        if new_dp_slots is not None:
-            raise ValueError("Selected rank removal requires external Elastic EP")
         if (prepared := self._prepared_elastic_ep) is not None:
             if prepared[0] == new_data_parallel_size:
                 return

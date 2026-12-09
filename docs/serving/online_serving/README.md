@@ -200,15 +200,19 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 With external load balancing, send the same `POST /scale_elastic_ep` to every
 current DP rank. To remove rank 1 from a three-rank group, use
-`{"new_data_parallel_size": 2, "removed_dp_ranks": [1]}`. Ranks 0 and 2 keep their IDs. Omitting
-`removed_dp_ranks` removes the highest active ranks first.
+`{"new_data_parallel_size": 2, "removed_dp_ranks": [1]}`. Ranks 0 and 2 keep
+their IDs. Omitting `removed_dp_ranks` removes the highest active ranks first.
 
 Keep all participants alive until the resize succeeds. If the coordinator is
 leaving, the lowest surviving rank takes over. To grow, send the target size to
-the active frontends and launch the new workers with
-`VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`, `--data-parallel-external-lb` and
+the active frontends and launch the new workers with that same
+`--data-parallel-size`, `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`,
+`--data-parallel-external-lb` and
 `--data-parallel-address` pointing to the current coordinator. vLLM assigns
 the lowest free slots. In this example the first joining worker gets rank 1.
+To retry an automatic assignment in the same resize, keep the same hostname
+and serving port (or Unix socket path). An explicit join can claim a free slot
+or retry its own reservation. An automatic join may have already reserved it.
 Selected removal requires at least two surviving DP ranks.
 
 ## Process Checkpoint APIs

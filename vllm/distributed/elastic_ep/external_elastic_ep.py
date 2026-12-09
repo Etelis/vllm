@@ -73,6 +73,9 @@ def reserve_join_slot(
     identity: bytes,
     requested_rank: int | None = None,
 ) -> tuple[int, tuple[int, ...]]:
+    if requested_rank is not None:
+        # An explicitly ranked replacement can retry from another host.
+        identity = f"rank/{requested_rank}".encode()
     address = get_engine_client_zmq_addr(False, host, port)
     with (
         zmq.Context() as ctx,

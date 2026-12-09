@@ -67,11 +67,14 @@ class MooncakeEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return True
 
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        if self.global_to_physical is not None:
-            topk_ids = torch.where(topk_ids >= 0, self.global_to_physical[topk_ids], -1)
-        if self.expert_slots is not None:
-            return torch.where(topk_ids >= 0, self.expert_slots[topk_ids], -1)
-        return topk_ids.to(torch.int64)
+        physical_ids = (
+            self.global_to_physical[topk_ids]
+            if self.global_to_physical is not None
+            else topk_ids.to(torch.int64)
+        )
+        if self.expert_slots is None:
+            return physical_ids
+        return torch.where(topk_ids >= 0, self.expert_slots[physical_ids], -1)
 
     def _check_supported(self, a1: torch.Tensor, quant_config: FusedMoEQuantConfig):
         if a1.dtype != torch.bfloat16:

@@ -2288,7 +2288,7 @@ class EngineCoreProc(EngineCore):
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
-        with zmq.Context() as ctx, ExitStack() as stack:
+        with ExitStack() as stack, zmq.Context() as ctx:
             input_sockets = [
                 stack.enter_context(
                     make_zmq_socket(

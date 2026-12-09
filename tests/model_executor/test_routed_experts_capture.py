@@ -250,7 +250,9 @@ def _cpu_capturer(tmp_path, monkeypatch, parallel_config=None):
 
 
 def test_capture_follows_surviving_dp_rank(tmp_path, monkeypatch):
-    config = ParallelConfig(data_parallel_size=3, data_parallel_rank=2)
+    config = ParallelConfig(
+        data_parallel_size=3, data_parallel_rank=2, distributed_executor_backend="mp"
+    )
     capturer = _cpu_capturer(tmp_path, monkeypatch, config)
 
     config.data_parallel_size = 2

@@ -2525,6 +2525,7 @@ class EngineArgs:
                 "For external load balancing, launch independent vLLM "
                 "instances without --data-parallel-* arguments."
             )
+        join_rank: int | None = None
         join_slots: tuple[int, ...] = ()
         if (
             self.enable_elastic_ep
@@ -2549,11 +2550,10 @@ class EngineArgs:
                 self._eep_join_identity,
                 self.data_parallel_rank,
             )
-            self.data_parallel_rank = join_rank
 
         # Local DP rank = 1, use pure-external LB.
         if data_parallel_external_lb:
-            if self.data_parallel_rank is None:
+            if self.data_parallel_rank is None and join_rank is None:
                 raise ValueError(
                     "Invalid data-parallel launch options: "
                     "`--data-parallel-external-lb` requires a data-parallel "
@@ -2659,7 +2659,9 @@ class EngineArgs:
             tensor_parallel_size=self.tensor_parallel_size,
             prefill_context_parallel_size=self.prefill_context_parallel_size,
             data_parallel_size=self.data_parallel_size,
-            data_parallel_rank=self.data_parallel_rank or 0,
+            data_parallel_rank=(
+                join_rank if join_rank is not None else self.data_parallel_rank or 0
+            ),
             data_parallel_external_lb=data_parallel_external_lb,
             data_parallel_size_local=data_parallel_size_local,
             master_addr=self.master_addr,
@@ -2723,7 +2725,7 @@ class EngineArgs:
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
         )
-        if join_slots:
+        if join_rank is not None:
             parallel_config.set_eep_membership(join_slots, join_rank)
 
         if (

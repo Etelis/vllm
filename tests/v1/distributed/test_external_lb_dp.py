@@ -15,6 +15,7 @@ import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
 import requests
+import torch
 
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
@@ -164,7 +165,8 @@ def test_refill_lowest_slots_and_hand_off_to_lowest_survivor():
     assert target_dp_slots(slots, 3, [2]) == (0, 3, 1)
 
 
-def test_concurrent_external_joins_reserve_distinct_slots():
+@pytest.mark.parametrize("requested", [None, 1])
+def test_concurrent_external_joins_reserve_distinct_slots(requested):
     from vllm.distributed.elastic_ep.external_elastic_ep import (
         ExternalElasticEPScaleUpHandshakeServer,
         reserve_join_slot,
@@ -187,7 +189,14 @@ def test_concurrent_external_joins_reserve_distinct_slots():
     )
 
     def join(identity: bytes):
-        return reserve_join_slot("127.0.0.1", port, 4, 3, identity)
+        return reserve_join_slot(
+            "127.0.0.1",
+            port,
+            4,
+            3,
+            identity,
+            requested if identity != b"worker-two" else None,
+        )
 
     server.start()
     try:
@@ -195,12 +204,42 @@ def test_concurrent_external_joins_reserve_distinct_slots():
             first, second = pool.map(join, (b"worker-one", b"worker-two"))
         assert {first, second} == {(2, slots), (3, slots)}
         assert join(b"worker-one") == first
+        if requested is not None:
+            assert join(b"replacement-host") == first == (slots.index(requested), slots)
         with pytest.raises(
             ValueError, match="All external EEP join slots are reserved"
         ):
-            join(b"worker-three")
+            reserve_join_slot("127.0.0.1", port, 4, 3, b"worker-three")
     finally:
         server.stop()
+
+
+def test_persistent_ep_buffer_keeps_expert_addresses_across_resize(monkeypatch):
+    from unittest.mock import Mock, call
+
+    from vllm.distributed.elastic_ep.buffer import ElasticEPBuffer
+
+    transport = Mock()
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    state = ElasticEPBuffer(transport, (0, 1, 2), 3, 2, False, torch.int64)
+    # Use CPU storage to check the same in-place lookup update used by CUDA graphs.
+    addresses = state.expert_slots = torch.empty(6, dtype=torch.int64)
+    state.commit((0, 2), None)
+    transport.disconnect_ranks.assert_called_once_with([1])
+    assert addresses[:4].tolist() == [0, 1, 4, 5]
+
+    slots = (0, 2, 1)
+    state.stage(slots, None)
+    assert state.active == (0, 2)
+    assert addresses[:4].tolist() == [0, 1, 4, 5]
+    state.commit(slots, None)
+    assert transport.connect_ranks.call_args_list == [
+        call([0, 1, 2]),
+        call([1], activate=False),
+    ]
+    transport.update_mask_buffer.assert_called_once_with(1, mask=False)
+    assert state.expert_slots is addresses
+    assert addresses.tolist() == [0, 1, 4, 5, 2, 3]
 
 
 def test_selected_shrink_preserves_ep_lane_order():
@@ -450,7 +489,7 @@ def _wait_for_scale_requests_to_start(
 
 @pytest.mark.distributed(num_gpus=3)
 @pytest.mark.skipif(
-    current_platform.device_count() < 3 * TP_SIZE,
+    torch.accelerator.device_count() < 3 * TP_SIZE,
     reason="External Elastic EP scale-up requires GPUs for three DP ranks",
 )
 @pytest.mark.skipif(
