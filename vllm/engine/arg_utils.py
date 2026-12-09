@@ -569,6 +569,7 @@ class EngineArgs:
     expert_placement_strategy: ExpertPlacementStrategy = (
         ParallelConfig.expert_placement_strategy
     )
+    _eep_join_identity: bytes | None = None
     _api_process_count: int = ParallelConfig._api_process_count
     _api_process_rank: int = ParallelConfig._api_process_rank
     max_parallel_loading_workers: int | None = (
@@ -2032,6 +2033,15 @@ class EngineArgs:
         engine_args = cls(
             **{attr: getattr(args, attr) for attr in attrs if hasattr(args, attr)}
         )
+        if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH and engine_args.enable_elastic_ep:
+            import socket
+            import uuid
+
+            endpoint = getattr(args, "uds", None) or getattr(args, "port", None)
+            if endpoint is not None:
+                engine_args._eep_join_identity = uuid.uuid5(
+                    uuid.NAMESPACE_DNS, f"{socket.gethostname()}/{endpoint}"
+                ).bytes
         return engine_args
 
     def create_model_config(self) -> ModelConfig:
@@ -2515,6 +2525,32 @@ class EngineArgs:
                 "For external load balancing, launch independent vLLM "
                 "instances without --data-parallel-* arguments."
             )
+        join_slots: tuple[int, ...] = ()
+        if (
+            self.enable_elastic_ep
+            and data_parallel_external_lb
+            and envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        ):
+            from vllm.distributed.elastic_ep.external_elastic_ep import (
+                reserve_join_slot,
+            )
+
+            if self._eep_join_identity is None:
+                import uuid
+
+                self._eep_join_identity = uuid.uuid4().bytes
+            join_rank, join_slots = reserve_join_slot(
+                self.data_parallel_address
+                or self.master_addr
+                or ParallelConfig.data_parallel_master_ip,
+                self.data_parallel_rpc_port or ParallelConfig.data_parallel_rpc_port,
+                self.data_parallel_size,
+                self.data_parallel_coordinator_startup_timeout_seconds,
+                self._eep_join_identity,
+                self.data_parallel_rank,
+            )
+            self.data_parallel_rank = join_rank
+
         # Local DP rank = 1, use pure-external LB.
         if data_parallel_external_lb:
             if self.data_parallel_rank is None:
@@ -2687,6 +2723,9 @@ class EngineArgs:
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
         )
+        if join_slots:
+            parallel_config.set_eep_membership(join_slots, join_rank)
+
         if (
             envs.VLLM_PP_LAYER_PARTITION is not None
             and parallel_config.pipeline_parallel_size == 1

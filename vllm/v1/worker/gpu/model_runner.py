@@ -613,7 +613,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @property
     def dp_rank(self) -> int:
         # Not cached: elastic EP rewrites parallel_config in place on reconfigure.
-        return self.parallel_config.data_parallel_rank
+        return self.parallel_config.data_parallel_group_rank
 
     def get_model(self) -> nn.Module:
         return self.model

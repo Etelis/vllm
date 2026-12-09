@@ -149,7 +149,7 @@ class RoutedExpertsCapturer:
         where only the publishing TP0 rank needs the real rows.
         """
         n = topk_ids.shape[0]
-        dp_rank = self.parallel_config.data_parallel_rank
+        dp_rank = self.parallel_config.data_parallel_group_rank
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None:
             if ctx.batch_descriptor is None:

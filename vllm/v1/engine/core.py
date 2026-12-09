@@ -2437,7 +2437,7 @@ class EngineCoreProc(EngineCore):
                     assert coord_socket is not None
                     config = self.vllm_config.parallel_config
                     if config.enable_elastic_ep and config.data_parallel_external_lb:
-                        outputs.engine_index = config.data_parallel_rank
+                        outputs.engine_index = config.data_parallel_group_rank
                     coord_socket.send_multipart(encoder.encode(outputs))
                     continue
 
@@ -2753,7 +2753,7 @@ class DPEngineCoreProc(EngineCoreProc):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         # Configure GPUs and stateless process group for data parallel.
         parallel_config = vllm_config.parallel_config
-        dp_rank = parallel_config.data_parallel_rank
+        dp_rank = parallel_config.data_parallel_group_rank
         dp_size = parallel_config.data_parallel_size
         local_dp_rank = parallel_config.data_parallel_rank_local
 
@@ -3022,24 +3022,7 @@ class DPEngineCoreProc(EngineCoreProc):
 
         new_parallel_config = deepcopy(self.vllm_config.parallel_config)
         old_dp_size = new_parallel_config.data_parallel_size
-        new_parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
-        if (
-            reconfig_request.new_data_parallel_rank
-            != ReconfigureRankType.KEEP_CURRENT_RANK
-        ):
-            new_parallel_config.data_parallel_rank = (
-                reconfig_request.new_data_parallel_rank
-            )
-        new_parallel_config.data_parallel_master_ip = (
-            reconfig_request.new_data_parallel_master_ip
-        )
-        new_parallel_config.data_parallel_master_port = (
-            reconfig_request.new_data_parallel_master_port
-        )
-        new_parallel_config._data_parallel_master_port_list = (
-            reconfig_request.new_data_parallel_master_port_list
-        )
-        new_parallel_config._coord_store_port = reconfig_request.coord_store_port
+        reconfig_request.update_parallel_config(new_parallel_config)
 
         is_scale_down = reconfig_request.new_data_parallel_size < old_dp_size
         is_shutdown = (
@@ -3085,7 +3068,7 @@ class DPEngineCoreProc(EngineCoreProc):
         2) Both scale up/down: to notify EngineCoreClient that existing
            core engines have already switched to the new parallel setup.
         """
-        dp_rank = self.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.vllm_config.parallel_config.data_parallel_group_rank
         notification_data = (notification_type.value, dp_rank)
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(

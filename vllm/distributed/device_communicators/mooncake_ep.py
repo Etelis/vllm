@@ -4,8 +4,6 @@
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -14,15 +12,8 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
 )
+from vllm.distributed.elastic_ep.buffer import ElasticEPBuffer, ep_slots
 from vllm.distributed.utils import StatelessProcessGroup
-
-
-@dataclass
-class _MooncakeEPBufferState:
-    buffer: Any
-    max_num_ep_ranks: int
-    connected_ep_size: int
-    active_ep_size: int
 
 
 class MooncakeEPAll2AllManager(All2AllManagerBase):
@@ -30,7 +21,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     This backend supports elastic EP with dynamic rank connection/disconnection.
     """
 
-    _buffer: _MooncakeEPBufferState | None = None
+    _buffer: ElasticEPBuffer | None = None
     _lock = threading.RLock()
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
@@ -76,8 +67,9 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         assert MooncakeEPAll2AllManager._buffer is None, (
             "Mooncake EP buffer already initialized"
         )
+        slots = ep_slots(parallel_config._eep_slots, self.world_size)
         buffer = Buffer.create_elastic(
-            rank=self.rank,
+            rank=slots[self.rank],
             tcp_store_group=self.tcp_store_group.store,
         )
         buffer.update_memory_buffers(
@@ -85,84 +77,47 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
             num_experts_per_rank=num_experts_per_rank,
             num_rdma_bytes=num_rdma_bytes,
         )
-        ranks_to_connect = list(range(self.world_size))
-        buffer.connect_ranks(ranks_to_connect)
-        MooncakeEPAll2AllManager._buffer = _MooncakeEPBufferState(
-            buffer=buffer,
-            max_num_ep_ranks=max_num_ep_ranks,
-            connected_ep_size=self.world_size,
-            active_ep_size=self.world_size,
+        MooncakeEPAll2AllManager._buffer = ElasticEPBuffer(
+            buffer,
+            slots,
+            max_num_ep_ranks,
+            num_experts_per_rank,
+            parallel_config.enable_elastic_ep
+            and parallel_config.data_parallel_external_lb,
+            torch.int64,
+        )
+        MooncakeEPAll2AllManager._last_mask = (
+            MooncakeEPAll2AllManager._buffer.expected_mask()
         )
 
-    def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
-        assert MooncakeEPAll2AllManager._buffer is not None
-        state = MooncakeEPAll2AllManager._buffer
-        if ep_size <= state.connected_ep_size:
-            return
+    @property
+    def expert_slots(self) -> torch.Tensor | None:
+        assert self._buffer is not None
+        return self._buffer.expert_slots
 
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_connect = list(range(state.connected_ep_size, ep_size))
-        state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
-        state.connected_ep_size = ep_size
-        if make_active:
-            state.active_ep_size = ep_size
+    def stage_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
+        with self._lock:
+            assert self._buffer is not None
+            self._buffer.stage(
+                ep_slots(dp_slots, self.world_size), self.tcp_store_group.store
+            )
 
-    def _disconnect_to_ep_size(self, ep_size: int) -> None:
-        assert MooncakeEPAll2AllManager._buffer is not None
-        state = MooncakeEPAll2AllManager._buffer
-        if ep_size >= state.connected_ep_size:
-            return
-
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_disconnect = list(range(ep_size, state.connected_ep_size))
-        state.buffer.disconnect_ranks(ranks_to_disconnect)
-        state.connected_ep_size = ep_size
-        state.active_ep_size = min(state.active_ep_size, ep_size)
-
-    def _unmask_connected_ranks(self, target_ep_size: int) -> None:
-        assert MooncakeEPAll2AllManager._buffer is not None
-        state = MooncakeEPAll2AllManager._buffer
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        if target_ep_size <= state.active_ep_size:
-            return
-        assert state.connected_ep_size >= target_ep_size
-
-        for rank in range(state.active_ep_size, target_ep_size):
-            state.buffer.update_mask_buffer(rank, mask=False)
-        torch.accelerator.synchronize()
-        state.active_ep_size = target_ep_size
-
-    def _stage_ep_size(self) -> None:
-        assert MooncakeEPAll2AllManager._buffer is not None
-        state = MooncakeEPAll2AllManager._buffer
-        target_ep_size = self.world_size
-
-        # Scale-up can safely connect standby ranks while leaving them masked.
-        # Scale-down must not disconnect active ranks until commit.
-        if target_ep_size > state.connected_ep_size:
-            self._connect_to_ep_size(target_ep_size, make_active=False)
-
-    def stage_ep_size(self) -> None:
-        with MooncakeEPAll2AllManager._lock:
-            self._stage_ep_size()
-
-    def commit_ep_size(self) -> None:
-        """Commit the staged EP size to the active communication set."""
-        with MooncakeEPAll2AllManager._lock:
-            assert MooncakeEPAll2AllManager._buffer is not None
-            state = MooncakeEPAll2AllManager._buffer
-            target_ep_size = self.world_size
-
-            if target_ep_size < state.connected_ep_size:
-                self._disconnect_to_ep_size(target_ep_size)
-            elif target_ep_size > state.connected_ep_size:
-                self._connect_to_ep_size(target_ep_size, make_active=True)
-
-            self._unmask_connected_ranks(target_ep_size)
+    def commit_ep_size(self, dp_slots: tuple[int, ...] = ()) -> None:
+        with self._lock:
+            assert self._buffer is not None
+            self._buffer.commit(
+                ep_slots(dp_slots, self.world_size), self.tcp_store_group.store
+            )
+            MooncakeEPAll2AllManager._last_mask = self._buffer.expected_mask()
 
     @contextmanager
     def mask_remote_ranks(self) -> Iterator[None]:
-        peers = [rank for rank in range(self.world_size) if rank != self.rank]
+        assert self._buffer is not None
+        peers = [
+            slot
+            for slot in self._buffer.active
+            if slot != self._buffer.active[self.rank]
+        ]
         assert MooncakeEPAll2AllManager._buffer is not None
         buffer = MooncakeEPAll2AllManager._buffer.buffer
         for rank in peers:

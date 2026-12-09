@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import copy
 import enum
+import itertools
 import uuid
 from dataclasses import dataclass
 from threading import Event, Thread
@@ -32,28 +33,64 @@ logger = init_logger(__name__)
 POLL_BACKOFF_STEPS_S = (0.1, 0.2, 0.4, 0.8)
 
 
-def normalize_removed_dp_ranks(
-    old_size: int, new_size: int, removed: list[int], all2all_backend: str
-) -> list[int] | None:
-    if (
-        not 0 < new_size < old_size
-        or len(removed) != old_size - new_size
-        or any(type(r) is not int or not 0 <= r < old_size for r in removed)
-        or len(set(removed)) != len(removed)
+def target_dp_slots(
+    current: tuple[int, ...],
+    new_size: int,
+    removed: list[int] | None,
+) -> tuple[int, ...]:
+    """Stable slot at each dense group position in the next generation."""
+    if removed is not None:
+        if (
+            not 0 < new_size < len(current)
+            or len(removed) != len(current) - new_size
+            or any(type(slot) is not int or slot not in current for slot in removed)
+            or len(set(removed)) != len(removed)
+        ):
+            raise ValueError(
+                "removed_dp_ranks must identify exactly the departing DP ranks"
+            )
+        if new_size == 1:
+            raise ValueError(
+                "Selected rank removal requires at least two surviving DP ranks"
+            )
+    if new_size >= len(current):
+        free = (slot for slot in range(new_size) if slot not in current)
+        return (*current, *itertools.islice(free, new_size - len(current)))
+    retiring = set(sorted(current)[new_size:] if removed is None else removed)
+    survivors = [slot for slot in current if slot not in retiring]
+    if current[0] in retiring:
+        successor = min(survivors)
+        survivors.remove(successor)
+        survivors.insert(0, successor)
+    return tuple(survivors)
+
+
+def reserve_join_slot(
+    host: str,
+    port: int,
+    size: int,
+    timeout: int,
+    identity: bytes,
+    requested_rank: int | None = None,
+) -> tuple[int, tuple[int, ...]]:
+    address = get_engine_client_zmq_addr(False, host, port)
+    with (
+        zmq.Context() as ctx,
+        make_zmq_socket(
+            ctx, address, zmq.DEALER, bind=False, linger=0, identity=identity
+        ) as sock,
     ):
-        raise ValueError(
-            "removed_dp_ranks must identify exactly the departing DP ranks"
+        sock.send(
+            msgspec.msgpack.encode(
+                {"status": "JOIN", "size": size, "rank": requested_rank}
+            )
         )
-    if new_size < 2:
-        raise ValueError(
-            "Selected rank removal requires at least two surviving DP ranks"
-        )
-    removed = sorted(removed)
-    if removed == list(range(new_size, old_size)):
-        return None
-    if all2all_backend in ("nixl_ep", "mooncake_ep"):
-        raise ValueError("This persistent-buffer backend requires suffix removal")
-    return removed
+        if not sock.poll(timeout * 1000):
+            raise TimeoutError("Timed out waiting for an external Elastic EP join slot")
+        response = msgspec.msgpack.decode(sock.recv())
+        if "error" in response:
+            raise ValueError(response["error"])
+        return response["group_rank"], tuple(response["slots"])
 
 
 class ExternalElasticEPScalePhase(enum.StrEnum):
@@ -143,6 +180,7 @@ class ExternalElasticEPScaleUpHandshakeServer:
 
     def _run(self) -> None:
         pending_ready_ranks = self.expected_new_ranks.copy()
+        reservations: dict[bytes, int] = {}
         try:
             with (
                 zmq.Context() as ctx,
@@ -168,6 +206,36 @@ class ExternalElasticEPScaleUpHandshakeServer:
                         continue
 
                     engine_identity, payload = handshake_socket.recv_multipart()
+                    message = msgspec.msgpack.decode(payload)
+                    status = message["status"]
+                    if status == "JOIN":
+                        slots = self.bootstrap.new_dp_slots
+                        free = sorted(
+                            self.expected_new_ranks - set(reservations.values())
+                        )
+                        reply: dict[str, str | int | tuple[int, ...]]
+                        requested = message.get("rank")
+                        if message["size"] != len(slots):
+                            reply = {
+                                "error": "Join target size differs from active resize"
+                            }
+                        elif engine_identity in reservations:
+                            slot = reservations[engine_identity]
+                            reply = {"group_rank": slots.index(slot), "slots": slots}
+                        elif requested is not None and requested not in free:
+                            reply = {"error": "Requested EEP join slot is unavailable"}
+                        elif free:
+                            slot = free[0] if requested is None else requested
+                            reservations[engine_identity] = slot
+                            reply = {"group_rank": slots.index(slot), "slots": slots}
+                        else:
+                            reply = {
+                                "error": "All external EEP join slots are reserved"
+                            }
+                        handshake_socket.send_multipart(
+                            (engine_identity, msgspec.msgpack.encode(reply))
+                        )
+                        continue
                     engine_rank = int.from_bytes(engine_identity, "little")
                     if engine_rank not in self.expected_new_ranks:
                         raise RuntimeError(
@@ -175,8 +243,6 @@ class ExternalElasticEPScaleUpHandshakeServer:
                             f"dp rank {engine_rank}"
                         )
 
-                    message = msgspec.msgpack.decode(payload)
-                    status = message["status"]
                     if status == "HELLO":
                         b = self.bootstrap
                         parallel_config: dict[str, int | str | list[int]] = {
@@ -421,7 +487,7 @@ class ExternalElasticEPScaleCoordinator:
         store: Any,
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
-        removed_dp_ranks: list[int] | None = None,
+        new_dp_slots: tuple[int, ...],
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
@@ -436,7 +502,10 @@ class ExternalElasticEPScaleCoordinator:
                     "Another external Elastic EP scaling operation is already active."
                 )
 
-        move_leader = removed_dp_ranks is not None and 0 in removed_dp_ranks
+        current_slots = self.client.vllm_config.parallel_config._eep_slots or tuple(
+            range(cur_data_parallel_size)
+        )
+        move_leader = current_slots[0] not in new_dp_slots
         if move_leader:
             config = self.client.vllm_config.parallel_config
             ip, coord_store_port = (
@@ -455,7 +524,8 @@ class ExternalElasticEPScaleCoordinator:
             new_data_parallel_master_port=master_ports.pop(),
             new_data_parallel_master_port_list=master_ports,
             coord_store_port=coord_store_port,
-            removed_dp_ranks=removed_dp_ranks,
+            old_dp_slots=current_slots,
+            new_dp_slots=new_dp_slots,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
@@ -478,10 +548,9 @@ class ExternalElasticEPScaleCoordinator:
 
         key = self.key(epoch, "successor")
         config = copy.copy(self.client.vllm_config.parallel_config)
-        if bootstrap.target_rank(config.data_parallel_rank) == 0:
+        if bootstrap.target_rank(config.data_parallel_group_rank) == 0:
             ip, port = self._setup_reconfig_bootstrap(get_ip())
-            config.data_parallel_rank = 0
-            config.data_parallel_size = bootstrap.new_data_parallel_size
+            bootstrap.update_parallel_config(config)
             config.data_parallel_master_ip = ip
             coordinator = DPCoordinator(
                 config, logging_config=self.client.vllm_config.logging_config
@@ -541,12 +610,7 @@ class ExternalElasticEPScaleCoordinator:
                 bootstrap.new_data_parallel_master_ip,
                 self.client.vllm_config.parallel_config.data_parallel_rpc_port,
             ),
-            expected_new_ranks=list(
-                range(
-                    cur_data_parallel_size,
-                    bootstrap.new_data_parallel_size,
-                )
-            ),
+            expected_new_ranks=list(bootstrap.new_dp_slots[cur_data_parallel_size:]),
             addresses=self._get_existing_engine_zmq_address(),
             bootstrap=bootstrap,
             num_redundant_experts=num_redundant_experts,
@@ -654,7 +718,7 @@ class ExternalElasticEPScaleCoordinator:
         self,
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
-        removed_dp_ranks: list[int] | None = None,
+        new_dp_slots: tuple[int, ...],
     ) -> None:
         from vllm.distributed.utils import get_cached_tcp_store_client
 
@@ -662,20 +726,14 @@ class ExternalElasticEPScaleCoordinator:
             if (
                 self.prepared_scale.bootstrap.new_data_parallel_size
                 == new_data_parallel_size
-                and self.prepared_scale.bootstrap.removed_dp_ranks == removed_dp_ranks
+                and self.prepared_scale.bootstrap.new_dp_slots == new_dp_slots
             ):
                 return
             raise RuntimeError("External Elastic EP scaling is already prepared.")
 
         parallel_config = self.client.vllm_config.parallel_config
-        dp_rank = parallel_config.data_parallel_rank
+        dp_rank = parallel_config.data_parallel_group_rank
         scale_up = new_data_parallel_size > cur_data_parallel_size
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
         # Validate expert capacity on every rank: rank 0 publishes no epoch
         # when validation fails, so peers must reject before polling for one.
         num_redundant_experts = self._calculate_num_redundant_experts(
@@ -701,7 +759,7 @@ class ExternalElasticEPScaleCoordinator:
                     control_store,
                     cur_data_parallel_size,
                     new_data_parallel_size,
-                    removed_dp_ranks,
+                    new_dp_slots,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),
@@ -725,7 +783,11 @@ class ExternalElasticEPScaleCoordinator:
 
             assert epoch is not None
             assert bootstrap is not None
-            if bootstrap.removed_dp_ranks != removed_dp_ranks:
+            if bootstrap.old_dp_slots != (
+                parallel_config._eep_slots or tuple(range(cur_data_parallel_size))
+            ):
+                raise ValueError("Frontends disagree on active DP ranks")
+            if bootstrap.new_dp_slots != new_dp_slots:
                 raise ValueError(
                     "Ranks supplied different removed_dp_ranks for this resize"
                 )
@@ -742,7 +804,7 @@ class ExternalElasticEPScaleCoordinator:
                     "all frontends to agree on the departing ranks",
                     timeout_s=300,
                 )
-            if removed_dp_ranks and 0 in removed_dp_ranks:
+            if bootstrap.old_dp_slots[0] not in new_dp_slots:
                 bootstrap = await self._prepare_coordinator_handoff(
                     control_store, epoch, bootstrap
                 )
@@ -759,10 +821,6 @@ class ExternalElasticEPScaleCoordinator:
 
             target_rank = bootstrap.target_rank(dp_rank)
             if target_rank >= 0:
-                if target_rank != dp_rank:
-                    bootstrap = msgspec.structs.replace(
-                        bootstrap, new_data_parallel_rank=target_rank
-                    )
                 await self.client.call_utility_async(
                     "reinitialize_distributed", bootstrap
                 )

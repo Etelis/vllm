@@ -293,7 +293,7 @@ class ElasticEPScalingState:
 
     @property
     def ready_key(self) -> str:
-        return f"eep_ready/{self.new_parallel_config.data_parallel_rank}"
+        return f"eep_ready/{self.new_parallel_config.data_parallel_group_rank}"
 
     def _mark_ready_for_switch(self) -> None:
         parallel_config = self.new_parallel_config

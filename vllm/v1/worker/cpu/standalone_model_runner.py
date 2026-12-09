@@ -329,7 +329,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
     @property
     def dp_rank(self) -> int:
-        return self.parallel_config.data_parallel_rank
+        return self.parallel_config.data_parallel_group_rank
 
     def get_model(self) -> torch.nn.Module:
         return self.model

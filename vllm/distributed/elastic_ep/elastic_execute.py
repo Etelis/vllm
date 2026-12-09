@@ -206,7 +206,7 @@ class ElasticEPScalingExecutor:
             raise RuntimeError("Another Elastic EP async method is active")
         if args and isinstance(args[0], ReconfigureDistributedRequest):
             self.reconfig_request = args[0]
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
         done_key = f"eep_async/{execute_method}/{dp_rank}/{self.worker.rank}"
         self._async_future = self._async_executor.submit(
             self._run_async, execute_method, *args, **kwargs
@@ -295,7 +295,7 @@ class ElasticEPScalingExecutor:
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
-        all2all_manager.stage_ep_size()
+        all2all_manager.stage_ep_size(reconfig_request.new_dp_slots)
         if not self._can_reuse_fused_moe_kernel():
             self.stage_standby_moe_quant_methods(all2all_manager)
         self._prepare_eplb_communicator(get_standby_eplb_group())
@@ -333,7 +333,7 @@ class ElasticEPScalingExecutor:
         )
 
         num_new_workers = new_dp_size - old_dp_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
 
         # Sender-receiver pairing: the first new_workers % old_dp_size
         # senders get (k+1) contiguous receivers, the rest get k
@@ -520,7 +520,7 @@ class ElasticEPScalingExecutor:
             if draft is not parallel_config:
                 reconfig_request.update_parallel_config(draft)
             speculator.dp_size = draft.data_parallel_size
-            speculator.dp_rank = draft.data_parallel_rank
+            speculator.dp_rank = draft.data_parallel_group_rank
 
         # Reconfigure MoE modules with new EP size
         moe_modules = [
@@ -568,7 +568,7 @@ class ElasticEPScalingExecutor:
                 num_local_physical_experts=num_local_experts,
             )
             self._commit_staged_moe_quant_methods()
-            get_ep_all2all_manager().commit_ep_size()
+            get_ep_all2all_manager().commit_ep_size(reconfig_request.new_dp_slots)
             # Legacy modular methods need to be recreated for the new EP size.
             for module in moe_modules:
                 if getattr(module._quant_method, "wraps_legacy_quant_method", False):
@@ -660,7 +660,7 @@ class ElasticEPScalingExecutor:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
         new_dp_size = dp_group.world_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_group_rank
 
         # Receive old_dp_size broadcasted during transfer_weights
         old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")

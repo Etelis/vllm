@@ -803,7 +803,7 @@ class DeepseekV41ModelState(DefaultModelState):
         """Whether any rank needs a replay batch and, if so, each rank's token count."""
         parallel_config = self.vllm_config.parallel_config
         agreed = torch.zeros(2, parallel_config.data_parallel_size, dtype=torch.int32)
-        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
+        agreed[:, parallel_config.data_parallel_group_rank] = torch.tensor(
             [needs_replay_batch, num_tokens]
         )
         if not should_skip_dp_coordination():

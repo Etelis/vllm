@@ -1448,21 +1448,26 @@ class AsyncLLM(EngineClient):
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
-        if removed_dp_ranks is not None:
+        if removed_dp_ranks is not None and not (
+            parallel_config.enable_elastic_ep
+            and parallel_config.data_parallel_external_lb
+        ):
+            raise ValueError("Selected rank removal requires external Elastic EP")
+        new_dp_slots = None
+        if parallel_config.data_parallel_external_lb:
             from vllm.distributed.elastic_ep.external_elastic_ep import (
-                normalize_removed_dp_ranks,
+                target_dp_slots,
             )
 
-            if not (
-                parallel_config.enable_elastic_ep
-                and parallel_config.data_parallel_external_lb
-            ):
-                raise ValueError("Selected rank removal requires external Elastic EP")
-            removed_dp_ranks = normalize_removed_dp_ranks(
-                old_data_parallel_size,
-                new_data_parallel_size,
-                removed_dp_ranks,
-                parallel_config.all2all_backend,
+            if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
+                raise ValueError(
+                    f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
+                    "--elastic-ep-max-dp-size is "
+                    f"{parallel_config.elastic_ep_max_dp_size}."
+                )
+            slots = parallel_config._eep_slots or tuple(range(old_data_parallel_size))
+            new_dp_slots = target_dp_slots(
+                slots, new_data_parallel_size, removed_dp_ranks
             )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
@@ -1473,18 +1478,13 @@ class AsyncLLM(EngineClient):
 
         # recreate stat loggers before the new engines start: they send
         # scheduler stats as soon as they come up.
-        if (
-            new_data_parallel_size > old_data_parallel_size
-            and self.log_stats
-            # A compacted engine can still emit a higher launch index.
-            and parallel_config.data_parallel_index < new_data_parallel_size
-        ):
+        if new_data_parallel_size > old_data_parallel_size and self.log_stats:
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
             # unregister during initialization. Need to understand
             # the intended behavior here better.
             self.logger_manager = self._new_logger_manager(
-                engine_idxs=list(range(new_data_parallel_size))
+                engine_idxs=list(new_dp_slots or range(new_data_parallel_size))
             )
             # Update the mutable ref so output_handler picks up the
             # new logger without creating a circular reference via self.
@@ -1492,23 +1492,15 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(
-            new_data_parallel_size, removed_dp_ranks
-        )
+        await self.engine_core.prepare_elastic_ep(new_data_parallel_size, new_dp_slots)
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
             await self._drain_requests_for_elastic_ep(drain_timeout)
 
         rank_will_retire = (
-            parallel_config.data_parallel_external_lb
-            and new_data_parallel_size < old_data_parallel_size
-            and parallel_config.data_parallel_rank
-            in (
-                removed_dp_ranks
-                if removed_dp_ranks is not None
-                else range(new_data_parallel_size, old_data_parallel_size)
-            )
+            new_dp_slots is not None
+            and parallel_config.data_parallel_rank not in new_dp_slots
         )
         if rank_will_retire:
             set_elastic_ep_rank_retired(True)

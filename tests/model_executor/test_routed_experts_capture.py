@@ -254,7 +254,7 @@ def test_capture_follows_surviving_dp_rank(tmp_path, monkeypatch):
     capturer = _cpu_capturer(tmp_path, monkeypatch, config)
 
     config.data_parallel_size = 2
-    config.data_parallel_rank = 1
+    config.set_eep_membership((0, 2), 1)
     ctx = _forward_context(dp_metadata=DPMetadata(torch.tensor([1, 2])))
     ids = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
     with override_forward_context(ctx):

@@ -1860,7 +1860,7 @@ def _init_elastic_ep_world(
     global _WORLD, _NODE_COUNT
     assert _WORLD is None, "world group already initialized"
     parallel_config = config.parallel_config
-    global_rank = parallel_config.data_parallel_rank * world_size + rank
+    global_rank = parallel_config.data_parallel_group_rank * world_size + rank
     global_world_size = parallel_config.world_size_across_dp
     all_ranks = list(range(global_world_size))
     group_ranks = [all_ranks[i : i + 1] for i in range(global_world_size)]
@@ -1920,7 +1920,7 @@ def init_distributed_environment(
         parallel_config = config.parallel_config
         # adjust to take into account data parallelism
         # offset the rank by the data parallel rank
-        rank = parallel_config.data_parallel_rank * world_size + rank
+        rank = parallel_config.data_parallel_group_rank * world_size + rank
         # adjust the world size to take into account data parallelism
         world_size = parallel_config.world_size_across_dp
 
