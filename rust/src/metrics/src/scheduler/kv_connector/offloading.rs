@@ -74,6 +74,9 @@ const PROMOTION_LATENCY_BUCKETS: &[f64] = &[
 const CPU_ALLOCATION_SIZE_BUCKETS: &[f64] = &[
     1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0,
 ];
+const CPU_READY_CHUNKS_AFTER_MISS_BUCKETS: &[f64] = &[
+    0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0,
+];
 const CPU_CHUNK_AGE_BUCKETS: &[f64] = &[
     1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 14400.0, 86400.0,
 ];
@@ -225,6 +228,12 @@ const DEFINITIONS: &[Definition] = &[
                call",
         labels: &[],
         kind: Kind::Histogram(CPU_ALLOCATION_SIZE_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_ready_chunks_after_miss",
+        help: "Ready CPU chunks after the first missing chunk in a sampled offload prefix lookup",
+        labels: &[],
+        kind: Kind::Histogram(CPU_READY_CHUNKS_AFTER_MISS_BUCKETS),
     },
     Definition {
         name: "vllm:kv_offload_cpu_chunk_idle_before_evict_seconds",
@@ -740,6 +749,10 @@ mod tests {
                         OffloadingSample::Observations(vec![45.0]),
                     )]),
                 ),
+                (
+                    "vllm:kv_offload_cpu_ready_chunks_after_miss".to_string(),
+                    BTreeMap::from([(vec![], OffloadingSample::Observations(vec![0.0, 2.0]))]),
+                ),
                 // `TieringOffloadingSpec` families, labeled by tier.
                 (
                     "vllm:kv_offload_tiering_chunk_hits".to_string(),
@@ -785,6 +798,8 @@ mod tests {
             vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
             vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
             vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
+            vllm:kv_offload_cpu_ready_chunks_after_miss_count{model_name="model",engine="0"} 4
+            vllm:kv_offload_cpu_ready_chunks_after_miss_sum{model_name="model",engine="0"} 4.0
             vllm:kv_offload_dropped_chunks_total{model_name="model",engine="0"} 6.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4

@@ -927,6 +927,12 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
     @override
+    def observe_prefix_miss(
+        self, suffix: Sequence[OffloadKey], req_context: ReqContext
+    ) -> None:
+        self.primary_tier.observe_prefix_miss(suffix, req_context)
+
+    @override
     def lookup(
         self,
         key: OffloadKey,

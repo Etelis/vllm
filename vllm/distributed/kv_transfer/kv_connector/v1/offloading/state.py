@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import random
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, overload
@@ -517,6 +518,8 @@ class RequestOffloadState:
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
+    # Exclusive end of the lookup range when a prefix miss stopped the walk.
+    missed_lookup_end_chunk_idx: int | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
@@ -651,6 +654,29 @@ class RequestOffloadState:
         key = make_offload_key(self.req.block_hashes[hash_idx], group_idx)
         self.key_index.positions[key] = boundary_tokens
         return key
+
+    def sample_miss_suffix(
+        self, num_external_tokens: int, sample_rate: float
+    ) -> Sequence[OffloadKey] | None:
+        """Sample once at allocation, including an empty suffix for a final miss."""
+        limit = self.missed_lookup_end_chunk_idx
+        if limit is None:
+            return None
+        self.missed_lookup_end_chunk_idx = None
+        (group,) = self.config.kv_group_configs
+        miss = self.group_states[0].lookup_hit_end_chunk_idx
+        end = min(limit, self.req.num_prompt_tokens // group.tokens_per_chunk)
+        # A failed commit or a sibling connector can drop the prefix.
+        cached = self.num_locally_computed_tokens + num_external_tokens
+        if miss >= end or cached // group.tokens_per_chunk != miss:
+            return None
+        if random.random() >= sample_rate:
+            return None
+        # Leave streaming requests' saved key positions untouched.
+        keys = _ChunkKeys(
+            self.req.block_hashes, group.group_idx, group.hashes_per_chunk
+        )
+        return keys[miss + 1 : end]
 
     def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
         for group_config, group_state in zip(

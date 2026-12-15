@@ -276,6 +276,15 @@ class OffloadingConnectorScheduler:
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
+        # In hybrid layouts a different group can shorten the prefix.
+        obs = vllm_config.observability_config
+        self._miss_sample_rate = (
+            obs.kv_cache_metrics_sample
+            if obs.kv_cache_metrics
+            and len(full_attention_groups) == 1
+            and not sliding_window_groups
+            else 0.0
+        )
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
         )
@@ -667,6 +676,12 @@ class OffloadingConnectorScheduler:
                     group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (
                         num_hit_chunks or 0
                     )
+                    if (
+                        self._miss_sample_rate
+                        and num_hit_chunks is not None
+                        and num_hit_chunks < len(offload_keys)
+                    ):
+                        req_status.missed_lookup_end_chunk_idx = num_chunks
                     # Set by the first pass only: a re-scan after a deferral is
                     # capped by the sparse groups' hit and would pull it down.
                     # A pending chunk must not extend the shared-prefix junction.
@@ -1041,6 +1056,7 @@ class OffloadingConnectorScheduler:
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.missed_lookup_end_chunk_idx = None
 
         num_hit_tokens: int | None
         probe = _LookupProbe()
@@ -1295,6 +1311,12 @@ class OffloadingConnectorScheduler:
     ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
+        if self._miss_sample_rate:
+            suffix = req_status.sample_miss_suffix(
+                num_external_tokens, self._miss_sample_rate
+            )
+            if suffix is not None:
+                self.manager.observe_prefix_miss(suffix, req_status.make_req_context())
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             for group_idx, group_blocks in enumerate(blocks.blocks):

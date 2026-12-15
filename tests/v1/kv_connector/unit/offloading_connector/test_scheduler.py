@@ -144,6 +144,7 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -2944,10 +2945,14 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
     )
 
 
-def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
+def _make_tiering_engine_scheduler(
+    secondary_tiers: list[dict[str, Any]], *, kv_cache_metrics: bool = False
+):
     """A real engine scheduler whose OffloadingConnector runs the real
     TieringOffloadingSpec manager; tests play the workers' reports."""
     vllm_config = create_vllm_config(block_size=4, max_num_batched_tokens=64)
+    vllm_config.observability_config.kv_cache_metrics = kv_cache_metrics
+    vllm_config.observability_config.kv_cache_metrics_sample = 1.0
     vllm_config.scheduler_config.async_scheduling = False
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -2963,6 +2968,52 @@ def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
     assert isinstance(connector, OffloadingConnector)
     assert connector.connector_scheduler is not None
     return scheduler, connector.connector_scheduler.manager
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("enabled", "gpu_tokens", "expected"),
+    [(True, 4, [2]), (True, 24, [0]), (False, 4, [])],
+)
+def test_ready_cpu_chunks_after_miss(
+    enabled, gpu_tokens, expected, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", tmp_path
+    )
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}], kv_cache_metrics=enabled
+    )
+    try:
+        connector = scheduler.connector
+        request = create_request(num_tokens=29, block_size=4)
+        connector.on_new_request(request)
+        keys = [make_offload_key(h, 0) for h in request.block_hashes]
+        # Two ready chunks separated by a pending write and another gap.
+        primary = manager.primary_tier
+        producer = ReqContext("producer")
+        assert primary.prepare_write([keys[2], keys[3], keys[5]], producer)
+        primary.complete_write([keys[2], keys[5]], producer)
+
+        # A repeated lookup before allocation must not double count the miss.
+        for _ in range(2):
+            assert connector.get_num_new_matched_tokens(request, gpu_tokens) == (
+                0,
+                False,
+            )
+        connector.update_state_after_alloc(request, KVCacheBlocks(()), 0)
+        connector.build_connector_meta(SchedulerOutput.make_empty())
+        stats = connector.get_kv_connector_stats()
+        assert stats is not None
+        values = stats.data["data"]
+        metric = "vllm:kv_offload_cpu_ready_chunks_after_miss"
+        assert values.get(metric, {}).get((), []) == expected
+        assert values[TieringOffloadingMetrics.CHUNK_QUERIES] == {
+            ("0:primary",): 1,
+            ("1:example",): 1,
+        }
+    finally:
+        scheduler.shutdown()
 
 
 def _store_in_flight(scheduler) -> set[int]:

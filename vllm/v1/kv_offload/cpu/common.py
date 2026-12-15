@@ -13,6 +13,7 @@ class CPUOffloadingMetrics:
     STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
     CPU_CACHE_USAGE_PERC = "vllm:kv_offload_cpu_cache_usage_perc"
     CPU_ALLOCATION_SIZE = "vllm:kv_offload_cpu_allocation_size"
+    CPU_READY_CHUNKS_AFTER_MISS = "vllm:kv_offload_cpu_ready_chunks_after_miss"
     CPU_CACHE_WRITE_USAGE_PERC = "vllm:kv_offload_cpu_cache_write_usage_perc"
     CPU_CACHE_READ_USAGE_PERC = "vllm:kv_offload_cpu_cache_read_usage_perc"
     CPU_CACHE_RETAINED_PERC = "vllm:kv_offload_cpu_cache_retained_perc"

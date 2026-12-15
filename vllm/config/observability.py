@@ -62,12 +62,14 @@ class ObservabilityConfig:
     and its shape may change in a future release."""
 
     kv_cache_metrics: bool = False
-    """Enable KV cache residency metrics (lifetime, idle time, reuse gaps).
+    """Enable KV cache residency metrics (lifetime, idle time, reuse gaps,
+    and CPU chunks ready beyond an offload prefix miss).
     Uses sampling to minimize overhead.
     Requires log stats to be enabled (i.e., --disable-log-stats not set)."""
 
     kv_cache_metrics_sample: float = Field(default=0.01, gt=0, le=1)
-    """Sampling rate for KV cache metrics (0.0, 1.0]. Default 0.01 = 1% of blocks."""
+    """Sampling rate for KV cache metrics (0.0, 1.0]. Defaults to 1% of blocks
+    and 1% of eligible offload prefix misses."""
 
     custom_histogram_buckets: dict[str, list[float]] | None = None
     """Custom Prometheus histogram bucket boundaries, as a JSON mapping from

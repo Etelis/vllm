@@ -76,7 +76,8 @@ Native offload core
    tiers key their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
-   tiering manager.
+   tiering manager. For `observe_prefix_miss`, the adapter selects the suffix
+   and the manager reports local residency.
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.

@@ -138,6 +138,15 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ),
                 buckets=(1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
             ),
+            CPUOffloadingMetrics.CPU_READY_CHUNKS_AFTER_MISS: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Ready CPU chunks after the first missing chunk in a "
+                        "sampled offload prefix lookup."
+                    ),
+                    buckets=(0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048),
+                )
+            ),
             CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT: (
                 OffloadingHistogramMetadata(
                     documentation=(

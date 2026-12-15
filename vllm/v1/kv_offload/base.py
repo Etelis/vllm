@@ -386,6 +386,15 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def observe_prefix_miss(
+        self, suffix: Sequence[OffloadKey], req_context: ReqContext
+    ) -> None:
+        """Observe local residency of the keys after a sampled prefix miss.
+
+        Do not query secondary storage or change cache state.
+        """
+        return
+
     @abstractmethod
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext

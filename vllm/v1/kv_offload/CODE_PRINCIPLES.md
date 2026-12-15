@@ -113,6 +113,9 @@ the property, not the consumer; labels are bounded enums that partition their
 universe; ship docs, help text, and every frontend (Python and Rust today)
 together.
 
+Keep `observe_prefix_miss` read-only. A sample must leave demand accounting,
+eviction order and secondary-tier work unchanged.
+
 ## Comments
 
 - Short and why-focused. No history, line numbers, revision references, or

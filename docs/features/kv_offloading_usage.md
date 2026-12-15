@@ -302,6 +302,24 @@ A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer
 
 A failed or partial store and a cache reset record nothing. All times use the monotonic clock of this engine, never the peer's.
 
+## CPU chunks beyond a prefix miss
+
+With a single full-attention offload group, enable `--kv-cache-metrics` to sample
+`vllm:kv_offload_cpu_ready_chunks_after_miss`. The histogram counts complete
+prompt chunks ready on CPU beyond the first offload miss, within the lookup limit.
+Sampling happens at allocation with probability `--kv-cache-metrics-sample`
+(default 0.01). It reads local metadata only.
+
+Full hits and deferred lookups contribute no observations. With tiering, a CPU
+miss served by a secondary tier counts as a hit. A promotion limit can cause a
+miss even when a secondary tier holds the chunk.
+
+For example, if the GPU supplies A–C, D is missing and E and G are ready on CPU,
+the observation is 2. A miss on the last chunk records 0. The zero bucket divided
+by the observation count gives the fraction of sampled misses with no later
+ready chunks. A positive value alone cannot establish why a chunk was missing
+or how many tokens a different policy could reuse.
+
 ## Custom Eviction Policies
 
 `eviction_policy` resolves through `CachePolicyFactory` (`vllm/v1/kv_offload/cpu/policies/factory.py`), which pre-registers the built-in `lru` and `arc` policies.

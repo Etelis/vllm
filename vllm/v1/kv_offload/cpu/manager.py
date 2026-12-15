@@ -336,6 +336,15 @@ class CPUOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
+    def observe_prefix_miss(
+        self, suffix: Sequence[OffloadKey], req_context: ReqContext
+    ) -> None:
+        ready = sum(self.lookup(key, req_context) is LookupResult.HIT for key in suffix)
+        self._chunk_stats.observe_histogram(
+            CPUOffloadingMetrics.CPU_READY_CHUNKS_AFTER_MISS, ready
+        )
+
+    @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
